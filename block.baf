@@ -113,12 +113,31 @@ fn (b *BlockBuilder) finish() []u8 {
 	return b.buf
 }
 
-// Encodes raw block payload with optional compression and 5-byte trailer.
-fn encode_block_with_trailer(raw []u8, comp Compression) ([]u8, error) {
+// Reusable block/blob compressor + CRC-32C framer (avoids allocating a fresh
+// zstd encoder match table on every block or blob).
+type BlockEncoder struct {
+	zstd_w  *zstd.Writer
+	comp_bb bytes.Buffer
+	out_buf []u8
+}
+
+fn (e *BlockEncoder) encode(raw []u8, comp Compression) ([]u8, error) {
 	payload := raw
 	used_comp := Compression.none
 	if comp == Compression.zstd && len(raw) >= 128 {
-		compressed := try zstd.compress(raw, zstd.best_speed)
+		e.comp_bb.reset()
+		if e.zstd_w == nil {
+			zw := try zstd.new_writer_level(&e.comp_bb, zstd.best_speed)
+			e.zstd_w = zw
+		} else {
+			e.zstd_w.reset(&e.comp_bb)
+		}
+		_, err := e.zstd_w.write(raw)
+		if err != nil {
+			return nil, err
+		}
+		try e.zstd_w.close()
+		compressed := e.comp_bb.bytes()
 		// Only keep compressed form if it saves at least 12.5%.
 		if len(compressed) < len(raw) - (len(raw) / 8) {
 			payload = compressed
@@ -126,12 +145,23 @@ fn encode_block_with_trailer(raw []u8, comp Compression) ([]u8, error) {
 		}
 	}
 
-	out := make([]u8, len(payload) + block_trailer_size)
-	_ = copy(out, payload)
-	out[len(payload)] = u8(used_comp)
-	crc := crc32c(out[:len(payload) + 1])
-	binary.little_endian().put_u32(out[len(payload) + 1:], mask_crc(crc))
-	return out, nil
+	need := len(payload) + block_trailer_size
+	if cap(e.out_buf) < need {
+		e.out_buf = make([]u8, need)
+	} else {
+		e.out_buf = e.out_buf[:need]
+	}
+	_ = copy(e.out_buf, payload)
+	e.out_buf[len(payload)] = u8(used_comp)
+	crc := crc32c(e.out_buf[:len(payload) + 1])
+	binary.little_endian().put_u32(e.out_buf[len(payload) + 1:], mask_crc(crc))
+	return e.out_buf, nil
+}
+
+// Encodes raw block payload with optional compression and 5-byte trailer.
+fn encode_block_with_trailer(raw []u8, comp Compression) ([]u8, error) {
+	var enc BlockEncoder
+	return enc.encode(raw, comp)
 }
 
 // Verifies CRC-32C trailer and decompresses a block read from disk.
@@ -163,6 +193,16 @@ fn decode_block_with_trailer(framed []u8) ([]u8, error) {
 	return nil, err_corrupt()
 }
 
+// Cached entry metadata for O(1) reverse iteration within a 16-entry restart bucket.
+type RevEntry struct {
+	off     i32
+	next    i32
+	k_start i32
+	k_len   i32
+	v_start i32
+	v_len   i32
+}
+
 // Pull cursor over entries in an uncompressed prefix-compressed block.
 // Optionally pins a CacheHandle and releases it on close() or re-init.
 type BlockIter struct {
@@ -178,6 +218,12 @@ type BlockIter struct {
 	val         []u8
 	is_valid    bool
 	iter_err    error
+
+	// Reverse-scan cache for the active restart bucket (at most 16 entries).
+	rev_bucket_id i64
+	rev_idx       i64
+	rev_entries   []RevEntry
+	rev_keys      []u8
 }
 
 fn init_block_iter(it *BlockIter, data []u8, handle *CacheHandle, use_internal_cmp bool, key_scratch []u8) error {
@@ -204,12 +250,16 @@ fn init_block_iter(it *BlockIter, data []u8, handle *CacheHandle, use_internal_c
 	it.next_offset = 0
 	if key_scratch != nil {
 		it.key_buf = key_scratch[:0]
+	} else if it.key_buf != nil {
+		it.key_buf = it.key_buf[:0]
 	} else {
 		it.key_buf = make([]u8, 0, 64)
 	}
 	it.val = nil
 	it.is_valid = false
 	it.iter_err = nil
+	it.rev_bucket_id = -1
+	it.rev_idx = -1
 	return nil
 }
 
@@ -231,27 +281,40 @@ fn (it *BlockIter) restart_point(idx i64) i64 {
 	return i64(binary.little_endian().u32(it.data[pos:pos + 4]))
 }
 
+// Fast inline varint decoder with 1-byte fast path (handles >99% of block lengths).
+fn fast_uvarint(data []u8, pos i64, limit i64) (u64, i64) {
+	if pos >= limit {
+		return 0, 0
+	}
+	b := data[pos]
+	if b < 0x80 {
+		return u64(b), 1
+	}
+	return binary.uvarint(data[pos:limit])
+}
+
 fn (it *BlockIter) parse_entry_at(off i64) bool {
-	if off >= it.restarts_offset {
+	limit := it.restarts_offset
+	if off >= limit {
 		it.is_valid = false
 		return false
 	}
 	pos := off
-	shared, n1 := binary.uvarint(it.data[pos:it.restarts_offset])
+	shared, n1 := fast_uvarint(it.data, pos, limit)
 	if n1 <= 0 {
 		it.iter_err = err_corrupt()
 		it.is_valid = false
 		return false
 	}
 	pos += n1
-	non_shared, n2 := binary.uvarint(it.data[pos:it.restarts_offset])
+	non_shared, n2 := fast_uvarint(it.data, pos, limit)
 	if n2 <= 0 {
 		it.iter_err = err_corrupt()
 		it.is_valid = false
 		return false
 	}
 	pos += n2
-	vlen, n3 := binary.uvarint(it.data[pos:it.restarts_offset])
+	vlen, n3 := fast_uvarint(it.data, pos, limit)
 	if n3 <= 0 {
 		it.iter_err = err_corrupt()
 		it.is_valid = false
@@ -259,7 +322,7 @@ fn (it *BlockIter) parse_entry_at(off i64) bool {
 	}
 	pos += n3
 
-	if i64(shared) > len(it.key_buf) || pos + i64(non_shared) + i64(vlen) > it.restarts_offset {
+	if i64(shared) > len(it.key_buf) || pos + i64(non_shared) + i64(vlen) > limit {
 		it.iter_err = err_corrupt()
 		it.is_valid = false
 		return false
@@ -276,7 +339,100 @@ fn (it *BlockIter) parse_entry_at(off i64) bool {
 	return true
 }
 
+// Decodes all entries in restart bucket `bucket_idx` once into rev_entries/rev_keys
+// so subsequent prev() calls within the bucket run in O(1) with zero varint decoding.
+fn (it *BlockIter) load_rev_bucket(bucket_idx i64) bool {
+	if bucket_idx < 0 || bucket_idx >= it.num_restarts {
+		it.rev_bucket_id = -1
+		it.is_valid = false
+		return false
+	}
+	start_off := it.restart_point(bucket_idx)
+	end_off := it.restarts_offset
+	if bucket_idx + 1 < it.num_restarts {
+		end_off = it.restart_point(bucket_idx + 1)
+	}
+
+	it.rev_entries = it.rev_entries[:0]
+	it.rev_keys = it.rev_keys[:0]
+
+	off := start_off
+	var prev_k_start i64 = 0
+	var prev_k_len i64 = 0
+	for off < end_off {
+		pos := off
+		shared, n1 := fast_uvarint(it.data, pos, end_off)
+		if n1 <= 0 {
+			it.iter_err = err_corrupt()
+			it.is_valid = false
+			return false
+		}
+		pos += n1
+		non_shared, n2 := fast_uvarint(it.data, pos, end_off)
+		if n2 <= 0 {
+			it.iter_err = err_corrupt()
+			it.is_valid = false
+			return false
+		}
+		pos += n2
+		vlen, n3 := fast_uvarint(it.data, pos, end_off)
+		if n3 <= 0 {
+			it.iter_err = err_corrupt()
+			it.is_valid = false
+			return false
+		}
+		pos += n3
+		if i64(shared) > prev_k_len || pos + i64(non_shared) + i64(vlen) > end_off {
+			it.iter_err = err_corrupt()
+			it.is_valid = false
+			return false
+		}
+
+		// Reconstruct key directly into rev_keys (no intermediate copy through key_buf).
+		k_start := len(it.rev_keys)
+		k_len := i64(shared) + i64(non_shared)
+		if shared > 0 {
+			it.rev_keys = append(it.rev_keys, ...it.rev_keys[prev_k_start:prev_k_start + i64(shared)])
+		}
+		it.rev_keys = append(it.rev_keys, ...it.data[pos:pos + i64(non_shared)])
+		pos += i64(non_shared)
+		v_start := pos
+		pos += i64(vlen)
+
+		it.rev_entries = append(it.rev_entries, RevEntry{
+			off: i32(off),
+			next: i32(pos),
+			k_start: i32(k_start),
+			k_len: i32(k_len),
+			v_start: i32(v_start),
+			v_len: i32(vlen),
+		})
+		prev_k_start = k_start
+		prev_k_len = k_len
+		off = pos
+	}
+
+	if len(it.rev_entries) == 0 {
+		it.rev_bucket_id = -1
+		it.is_valid = false
+		return false
+	}
+	it.rev_bucket_id = bucket_idx
+	return true
+}
+
+fn (it *BlockIter) select_rev_entry(idx i64) bool {
+	e := it.rev_entries[idx]
+	it.rev_idx = idx
+	it.offset = i64(e.off)
+	it.next_offset = i64(e.next)
+	it.val = it.data[i64(e.v_start):i64(e.v_start + e.v_len)]
+	it.is_valid = true
+	return true
+}
+
 fn (it *BlockIter) first() bool {
+	it.rev_bucket_id = -1
 	if it.restarts_offset == 0 {
 		it.is_valid = false
 		return false
@@ -287,25 +443,25 @@ fn (it *BlockIter) first() bool {
 
 fn (it *BlockIter) last() bool {
 	if it.restarts_offset == 0 {
+		it.rev_bucket_id = -1
 		it.is_valid = false
 		return false
 	}
-	it.key_buf = it.key_buf[:0]
-	off := it.restart_point(it.num_restarts - 1)
-	if !it.parse_entry_at(off) {
+	if !it.load_rev_bucket(it.num_restarts - 1) {
 		return false
 	}
-	for it.next_offset < it.restarts_offset {
-		if !it.parse_entry_at(it.next_offset) {
-			return false
-		}
-	}
-	return true
+	return it.select_rev_entry(len(it.rev_entries) - 1)
 }
 
 fn (it *BlockIter) next() bool {
 	if !it.is_valid {
 		return false
+	}
+	if it.rev_bucket_id >= 0 {
+		// Restore key_buf from cached reverse entry before advancing forward.
+		e := it.rev_entries[it.rev_idx]
+		it.key_buf = append(it.key_buf[:0], ...it.rev_keys[i64(e.k_start):i64(e.k_start + e.k_len)])
+		it.rev_bucket_id = -1
 	}
 	return it.parse_entry_at(it.next_offset)
 }
@@ -314,6 +470,21 @@ fn (it *BlockIter) prev() bool {
 	if !it.is_valid {
 		return false
 	}
+	if it.rev_bucket_id >= 0 {
+		if it.rev_idx > 0 {
+			return it.select_rev_entry(it.rev_idx - 1)
+		}
+		if it.rev_bucket_id == 0 {
+			it.rev_bucket_id = -1
+			it.is_valid = false
+			return false
+		}
+		if !it.load_rev_bucket(it.rev_bucket_id - 1) {
+			return false
+		}
+		return it.select_rev_entry(len(it.rev_entries) - 1)
+	}
+
 	orig := it.offset
 	if orig == 0 {
 		it.is_valid = false
@@ -330,17 +501,17 @@ fn (it *BlockIter) prev() bool {
 			hi = mid - 1
 		}
 	}
-	it.key_buf = it.key_buf[:0]
-	off := it.restart_point(lo)
-	if !it.parse_entry_at(off) {
+	if !it.load_rev_bucket(lo) {
 		return false
 	}
-	for it.next_offset < orig {
-		if !it.parse_entry_at(it.next_offset) {
-			return false
+	for i := len(it.rev_entries) - 1; i >= 0; i-- {
+		if i64(it.rev_entries[i].off) < orig {
+			return it.select_rev_entry(i)
 		}
 	}
-	return true
+	it.rev_bucket_id = -1
+	it.is_valid = false
+	return false
 }
 
 // Seeks to the last entry with key < target.
@@ -356,6 +527,7 @@ fn (it *BlockIter) seek_lt(target []u8) bool {
 
 // Seeks to the first entry with key >= target.
 fn (it *BlockIter) seek(target []u8) bool {
+	it.rev_bucket_id = -1
 	if it.restarts_offset == 0 {
 		it.is_valid = false
 		return false
@@ -393,6 +565,7 @@ fn (it *BlockIter) seek(target []u8) bool {
 
 // Zero-allocation seek for internal-key blocks comparing against (user_key, trailer).
 fn (it *BlockIter) seek_parts(user_key []u8, trailer u64) bool {
+	it.rev_bucket_id = -1
 	if it.restarts_offset == 0 {
 		it.is_valid = false
 		return false
@@ -427,26 +600,27 @@ fn (it *BlockIter) seek_parts(user_key []u8, trailer u64) bool {
 }
 
 fn (it *BlockIter) peek_restart_key(off i64) ([]u8, bool) {
-	if off < 0 || off >= it.restarts_offset {
+	limit := it.restarts_offset
+	if off < 0 || off >= limit {
 		return nil, false
 	}
 	pos := off
-	shared, n1 := binary.uvarint(it.data[pos:it.restarts_offset])
+	shared, n1 := fast_uvarint(it.data, pos, limit)
 	if n1 <= 0 || shared != 0 {
 		return nil, false
 	}
 	pos += n1
-	non_shared, n2 := binary.uvarint(it.data[pos:it.restarts_offset])
+	non_shared, n2 := fast_uvarint(it.data, pos, limit)
 	if n2 <= 0 {
 		return nil, false
 	}
 	pos += n2
-	_, n3 := binary.uvarint(it.data[pos:it.restarts_offset])
+	_, n3 := fast_uvarint(it.data, pos, limit)
 	if n3 <= 0 {
 		return nil, false
 	}
 	pos += n3
-	if pos + i64(non_shared) > it.restarts_offset {
+	if pos + i64(non_shared) > limit {
 		return nil, false
 	}
 	return it.data[pos:pos + i64(non_shared)], true
@@ -457,6 +631,10 @@ fn (it *BlockIter) valid() bool {
 }
 
 fn (it *BlockIter) key() []u8 {
+	if it.rev_bucket_id >= 0 {
+		e := it.rev_entries[it.rev_idx]
+		return it.rev_keys[i64(e.k_start):i64(e.k_start + e.k_len)]
+	}
 	return it.key_buf
 }
 

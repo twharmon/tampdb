@@ -13,7 +13,7 @@ import (
 
 const cache_shards i64 = 16
 const os_page_size u64 = 4096
-const slab_chunk_size i64 = 1024 * 1024 // 1 MiB off-heap slab
+const slab_chunk_size i64 = 256 * 1024 // 256 KiB off-heap slab (4 MiB across 16 shards)
 const max_pooled_class_size i64 = 65536 // 64 KiB
 const num_size_classes i64 = 5 // 4K, 8K, 16K, 32K, 64K
 

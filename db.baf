@@ -155,12 +155,16 @@ pub type Snapshot struct {
 }
 
 type WriteReq struct {
-	batch    *WriteBatch
-	tx       *Tx
-	sync     bool
-	notify   *task.Channel<i32>
-	finished bool
-	err      error
+	batch         *WriteBatch
+	tx            *Tx
+	has_single_op bool
+	op_kind       KeyKind
+	op_key        []u8
+	op_val        []u8
+	sync          bool
+	notify        *task.Channel<i32>
+	finished      bool
+	err           error
 }
 
 // Embedded LSM-tree key-value database. Safe for concurrent use across tasks.
@@ -197,6 +201,7 @@ pub type DB struct {
 	write_mu            sync.Mutex
 	write_leader_active bool
 	write_queue         []*WriteReq
+	scratch_batch       *WriteBatch
 	wal                 *LogWriter
 	wal_num             u64
 	next_seq            u64
@@ -247,6 +252,7 @@ pub fn open(dir str, opts Options) (*DB, error) {
 		tc: tc,
 		bc: bc,
 		vset: vset,
+		scratch_batch: new_batch(),
 		flush_ch: task.channel<i32>(1),
 		compact_ch: task.channel<i32>(1),
 		stall_ch: task.channel<i32>(1),
@@ -601,16 +607,12 @@ fn strings_has_suffix(s str, suffix str) bool {
 
 // Sets key to val using the DB's default sync_writes setting.
 pub fn (db *DB) set(key []u8, val []u8) error {
-	b := new_batch()
-	b.set(key, val)
-	return db.apply(b, db.opts.sync_writes)
+	return db.apply_single(KeyKind.put, key, val, db.opts.sync_writes)
 }
 
 // Deletes key using the DB's default sync_writes setting.
 pub fn (db *DB) delete(key []u8) error {
-	b := new_batch()
-	b.delete(key)
-	return db.apply(b, db.opts.sync_writes)
+	return db.apply_single(KeyKind.delete, key, nil, db.opts.sync_writes)
 }
 
 // Deletes all keys in half-open range [start, end).
@@ -618,9 +620,84 @@ pub fn (db *DB) delete_range(start []u8, end []u8) error {
 	if bytes.compare(start, end) >= 0 {
 		return nil
 	}
-	b := new_batch()
-	b.delete_range(start, end)
-	return db.apply(b, db.opts.sync_writes)
+	return db.apply_single(KeyKind.range_delete, start, end, db.opts.sync_writes)
+}
+
+fn (db *DB) apply_single(kind KeyKind, key []u8, val []u8, sync bool) error {
+	// Zero-allocation fast path when uncontended (no active leader and no queued writers).
+	db.write_mu.lock()
+	if !db.write_leader_active && len(db.write_queue) == 0 {
+		db.write_leader_active = true
+		db.write_mu.unlock()
+
+		err := db.commit_single_direct(kind, key, val, sync)
+
+		db.write_mu.lock()
+		db.write_leader_active = false
+		if len(db.write_queue) > 0 && db.write_queue[0].notify != nil {
+			_, _ = db.write_queue[0].notify.try_send(1)
+		}
+		db.write_mu.unlock()
+		return err
+	}
+	db.write_mu.unlock()
+
+	var req WriteReq
+	req.has_single_op = true
+	req.op_kind = kind
+	req.op_key = key
+	req.op_val = val
+	req.sync = sync
+	return db.enqueue_write(&req)
+}
+
+fn (db *DB) commit_single_direct(kind KeyKind, key []u8, val []u8, sync bool) error {
+	try db.make_room_for_write()
+
+	db.scratch_batch.reset()
+	if kind == KeyKind.put {
+		db.scratch_batch.set(key, val)
+	} else if kind == KeyKind.delete {
+		db.scratch_batch.delete(key)
+	} else if kind == KeyKind.range_delete {
+		db.scratch_batch.delete_range(key, val)
+	}
+
+	seq := db.next_seq
+	raw := db.scratch_batch.encode(seq)
+	try db.wal.write_record(raw)
+	if sync {
+		try db.wal.sync()
+	}
+
+	db.mu.lock()
+	active := db.mem
+	db.mu.unlock()
+
+	active.put_internal(key, seq, kind, val)
+	db.next_seq = seq + 1
+
+	if db.active_txs.load() > 0 {
+		rec := CommitRecord{commit_seq: seq}
+		if kind == KeyKind.range_delete {
+			rec.ranges = []KeyRange{{start: clone_bytes(key), end: clone_bytes(val)}}
+		} else {
+			rec.keys = [][]u8{clone_bytes(key)}
+		}
+		db.tx_mu.lock()
+		if db.active_txs.load() > 0 {
+			db.commit_log = append(db.commit_log, rec)
+		}
+		db.tx_mu.unlock()
+	}
+	db.visible_seq.store(seq)
+
+	if active.approx_size() >= db.opts.memtable_size {
+		if rerr := db.rotate_memtable(); rerr != nil {
+			db.record_bg_err(rerr)
+		}
+	}
+	return nil
 }
 
 // Applies batch atomically. When sync is true, waits until the WAL is fdatasync'd.
@@ -641,11 +718,14 @@ fn (db *DB) apply_internal(batch *WriteBatch, tx *Tx, sync bool) error {
 	req.batch = batch
 	req.tx = tx
 	req.sync = sync
+	return db.enqueue_write(&req)
+}
 
+fn (db *DB) enqueue_write(req *WriteReq) error {
 	db.write_mu.lock()
 	if db.write_leader_active {
 		req.notify = task.channel<i32>(1)
-		db.write_queue = append(db.write_queue, &req)
+		db.write_queue = append(db.write_queue, req)
 		for db.write_leader_active && !req.finished {
 			db.write_mu.unlock()
 			_, _ = req.notify.recv()
@@ -657,7 +737,7 @@ fn (db *DB) apply_internal(batch *WriteBatch, tx *Tx, sync bool) error {
 			return err
 		}
 	} else {
-		db.write_queue = append(db.write_queue, &req)
+		db.write_queue = append(db.write_queue, req)
 	}
 
 	// Become group-commit leader and drain queued writers.
@@ -674,7 +754,7 @@ fn (db *DB) apply_internal(batch *WriteBatch, tx *Tx, sync bool) error {
 	my_err := req.err
 	for _, r := range group {
 		r.finished = true
-		if r != &req && r.notify != nil {
+		if r != req && r.notify != nil {
 			_, _ = r.notify.try_send(1)
 		}
 	}
@@ -684,6 +764,20 @@ fn (db *DB) apply_internal(batch *WriteBatch, tx *Tx, sync bool) error {
 	db.write_mu.unlock()
 
 	return my_err
+}
+
+fn append_req_to_batch(dst *WriteBatch, r *WriteReq) void {
+	if r.has_single_op {
+		if r.op_kind == KeyKind.put {
+			dst.set(r.op_key, r.op_val)
+		} else if r.op_kind == KeyKind.delete {
+			dst.delete(r.op_key)
+		} else if r.op_kind == KeyKind.range_delete {
+			dst.delete_range(r.op_key, r.op_val)
+		}
+		return
+	}
+	dst.append_batch(r.batch)
 }
 
 fn (db *DB) commit_group(group []*WriteReq) void {
@@ -706,20 +800,31 @@ fn (db *DB) commit_group(group []*WriteReq) void {
 	var combined *WriteBatch
 	var accepted []*WriteReq
 	var pending_records []CommitRecord
+	direct_single := false
 
-	// Uncontended single-writer fast path avoids allocating a combined batch copy.
+	// Uncontended single-writer fast path avoids allocating a combined WriteBatch.
 	if len(group) == 1 && !track_commits && group[0].tx == nil {
 		r := group[0]
-		if r.batch == nil || r.batch.len() == 0 {
-			return
-		}
-		need_sync = r.sync
-		combined = r.batch
-		accepted = group
-	} else {
-		combined = new_batch()
-		for _, r := range group {
+		if r.has_single_op {
+			db.scratch_batch.reset()
+			append_req_to_batch(db.scratch_batch, r)
+			need_sync = r.sync
+			combined = db.scratch_batch
+			accepted = group
+			direct_single = true
+		} else {
 			if r.batch == nil || r.batch.len() == 0 {
+				return
+			}
+			need_sync = r.sync
+			combined = r.batch
+			accepted = group
+		}
+	} else {
+		db.scratch_batch.reset()
+		combined = db.scratch_batch
+		for _, r := range group {
+			if !r.has_single_op && (r.batch == nil || r.batch.len() == 0) {
 				continue
 			}
 			if r.tx != nil && r.tx.has_conflict(existing_commits, pending_records) {
@@ -729,11 +834,21 @@ fn (db *DB) commit_group(group []*WriteReq) void {
 			if r.sync {
 				need_sync = true
 			}
-			combined.append_batch(r.batch)
+			append_req_to_batch(combined, r)
 			accepted = append(accepted, r)
 			if track_commits {
 				end_seq := db.next_seq + u64(combined.len()) - 1
-				pending_records = append(pending_records, extract_commit_record(r.batch.encode(0), end_seq))
+				if r.has_single_op {
+					rec := CommitRecord{commit_seq: end_seq}
+					if r.op_kind == KeyKind.range_delete {
+						rec.ranges = []KeyRange{{start: clone_bytes(r.op_key), end: clone_bytes(r.op_val)}}
+					} else {
+						rec.keys = [][]u8{clone_bytes(r.op_key)}
+					}
+					pending_records = append(pending_records, rec)
+				} else {
+					pending_records = append(pending_records, extract_commit_record(r.batch.encode(0), end_seq))
+				}
 			}
 		}
 	}
@@ -765,12 +880,20 @@ fn (db *DB) commit_group(group []*WriteReq) void {
 	active := db.mem
 	db.mu.unlock()
 
-	_, count, err := apply_batch_to_mem(raw, active)
-	if err != nil {
-		for _, r := range accepted {
-			r.err = err
+	var count u32
+	if direct_single {
+		r := group[0]
+		active.put_internal(r.op_key, base_seq, r.op_kind, r.op_val)
+		count = 1
+	} else {
+		var err error
+		_, count, err = apply_batch_to_mem(raw, active)
+		if err != nil {
+			for _, r := range accepted {
+				r.err = err
+			}
+			return
 		}
-		return
 	}
 
 	last_seq := base_seq + u64(count) - 1
@@ -1310,13 +1433,18 @@ fn (db *DB) acquire_read_state() (*Version, []*MemTable, u64, error) {
 	ver := db.vset.current
 	ver.ref()
 
-	// Ordered newest-to-oldest: active memtable first, then imms newest to oldest.
-	mems := make([]*MemTable, 0, 1 + len(db.imms))
-	db.mem.ref()
-	mems = append(mems, db.mem)
-	for i := len(db.imms) - 1; i >= 0; i-- {
-		db.imms[i].ref()
-		mems = append(mems, db.imms[i])
+	// Skip allocating []*MemTable when active memtable is empty and no imms exist.
+	var mems []*MemTable
+	if db.mem.count() > 0 || len(db.imms) > 0 {
+		mems = make([]*MemTable, 0, 1 + len(db.imms))
+		if db.mem.count() > 0 {
+			db.mem.ref()
+			mems = append(mems, db.mem)
+		}
+		for i := len(db.imms) - 1; i >= 0; i-- {
+			db.imms[i].ref()
+			mems = append(mems, db.imms[i])
+		}
 	}
 	read_seq := db.visible_seq.load()
 	return ver, mems, read_seq, nil
@@ -1489,6 +1617,9 @@ fn (db *DB) new_iterator_with_overlay(
 	var raw_rangedels []RangeTombstone
 
 	for _, m := range mems {
+		if m.count() == 0 {
+			continue
+		}
 		db_iters = append(db_iters, m.new_iter())
 		if rds := m.fragmented_rangedels(); len(rds) > 0 {
 			for _, rt := range rds {
@@ -1499,7 +1630,8 @@ fn (db *DB) new_iterator_with_overlay(
 		}
 	}
 
-	// L0 sublevels: each sublevel is strictly non-overlapping and becomes a single LevelIter.
+	// L0 sublevels: each sublevel is strictly non-overlapping.
+	// Single-file sublevels bypass LevelIter indirection directly.
 	for _, sub := range ver.l0_sublevels {
 		var sub_files []*FileMeta
 		for _, f := range sub {
@@ -1521,7 +1653,15 @@ fn (db *DB) new_iterator_with_overlay(
 				}
 			}
 		}
-		if len(sub_files) > 0 {
+		if len(sub_files) == 1 {
+			pti, perr := new_pinned_table_iter(db.tc, sub_files[0].file_num)
+			if perr != nil {
+				close_all_iters(db_iters)
+				db.release_read_state(ver, mems)
+				return nil, perr
+			}
+			db_iters = append(db_iters, pti)
+		} else if len(sub_files) > 1 {
 			db_iters = append(db_iters, new_level_iter(db.tc, sub_files))
 		}
 	}
@@ -1548,22 +1688,39 @@ fn (db *DB) new_iterator_with_overlay(
 				}
 			}
 		}
-		if len(lvl_files) > 0 {
+		if len(lvl_files) == 1 {
+			pti, perr := new_pinned_table_iter(db.tc, lvl_files[0].file_num)
+			if perr != nil {
+				close_all_iters(db_iters)
+				db.release_read_state(ver, mems)
+				return nil, perr
+			}
+			db_iters = append(db_iters, pti)
+		} else if len(lvl_files) > 1 {
 			db_iters = append(db_iters, new_level_iter(db.tc, lvl_files))
 		}
 	}
 
-	var top_merge *MergingIter
+	var base_iter InternalIter
+	if len(db_iters) == 0 {
+		base_iter = &EmptyIter{}
+	} else if len(db_iters) == 1 {
+		base_iter = db_iters[0]
+	} else {
+		base_iter = new_merging_iter(db_iters)
+	}
+
+	var top_iter InternalIter
 	if overlay != nil && overlay.count() > 0 {
 		// Filter DB snapshot entries to seq <= db_read_seq so overlay writes
 		// (at db_read_seq + 1 .. effective_read_seq) cleanly shadow them.
-		db_merge := new_snapshot_filter_iter(new_merging_iter(db_iters), db_read_seq)
-		top_merge = new_merging_iter([]InternalIter{overlay.new_iter(), db_merge})
+		db_filtered := new_snapshot_filter_iter(base_iter, db_read_seq)
+		top_iter = new_merging_iter([]InternalIter{overlay.new_iter(), db_filtered})
 		if ords := overlay.fragmented_rangedels(); len(ords) > 0 {
 			raw_rangedels = append(raw_rangedels, ...ords)
 		}
 	} else {
-		top_merge = new_merging_iter(db_iters)
+		top_iter = base_iter
 	}
 
 	return &Iterator{
@@ -1573,7 +1730,7 @@ fn (db *DB) new_iterator_with_overlay(
 		read_seq: effective_read_seq,
 		lower: clone_bytes(start),
 		upper: clone_bytes(end),
-		merge: top_merge,
+		merge: top_iter,
 		rangedels: fragment_rangedels(raw_rangedels),
 		dir: iter_dir_forward,
 	}, nil

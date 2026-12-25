@@ -88,6 +88,7 @@ type BlobWriter struct {
 	file        WritableFile
 	file_num    u64
 	compression Compression
+	encoder     BlockEncoder
 	offset      u64
 	entry_count u64
 	value_bytes i64
@@ -102,7 +103,7 @@ fn new_blob_writer(file WritableFile, file_num u64, comp Compression) *BlobWrite
 }
 
 fn (w *BlobWriter) add(val []u8) (BlobHandle, error) {
-	framed := try encode_block_with_trailer(val, w.compression)
+	framed := try w.encoder.encode(val, w.compression)
 	handle := BlobHandle{
 		file_num: w.file_num,
 		offset: w.offset,

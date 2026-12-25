@@ -72,18 +72,12 @@ fn (w *LogWriter) write_record(payload []u8) error {
 		}
 
 		frag := payload[pos:pos + frag_len]
-		var type_byte [1]u8
-		type_byte[0] = rec_type
-		crc := crc32c_update(crc32c(type_byte[:]), frag)
-		masked := mask_crc(crc)
-
-		var hdr [log_header_size]u8
-		binary.little_endian().put_u32(hdr[0:4], masked)
-		binary.little_endian().put_u16(hdr[4:6], u16(frag_len))
-		hdr[6] = rec_type
-
-		w.buf = append(w.buf, ...hdr[:])
+		hdr_pos := len(w.buf)
+		// Reserve 7-byte header, append payload contiguously, then CRC [rec_type || frag] in one pass.
+		w.buf = append(w.buf, 0, 0, 0, 0, u8(frag_len), u8(frag_len >> 8), rec_type)
 		w.buf = append(w.buf, ...frag)
+		crc := crc32c(w.buf[hdr_pos + 6:hdr_pos + log_header_size + frag_len])
+		binary.little_endian().put_u32(w.buf[hdr_pos:hdr_pos + 4], mask_crc(crc))
 
 		w.block_offset += log_header_size + frag_len
 		pos += frag_len

@@ -46,16 +46,40 @@ pebble_bin, tamp_bin, tmp_root, runs_s = sys.argv[1:5]
 runs = int(runs_s)
 workloads = sys.argv[5:]
 
+def dir_bytes(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for fn in files:
+            try:
+                total += os.path.getsize(os.path.join(root, fn))
+            except OSError:
+                pass
+    return total
+
 def run_one(bin_path, workload, tag):
     d = os.path.join(tmp_root, f"{workload}_{tag}")
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d, exist_ok=True)
-    out = subprocess.check_output([bin_path, workload, d], text=True).strip()
+    proc = subprocess.Popen(
+        [bin_path, workload, d],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    _, status, rusage = os.wait4(proc.pid, 0)
+    out = proc.stdout.read().strip()
+    err = proc.stderr.read().strip()
+    proc.stdout.close()
+    proc.stderr.close()
+    if status != 0:
+        raise RuntimeError(f"{bin_path} {workload} failed (status={status}): {err}")
+    disk = dir_bytes(d)
+    rss_kib = rusage.ru_maxrss  # KiB on Linux
     shutil.rmtree(d, ignore_errors=True)
     for line in out.splitlines():
         if line.startswith("RESULT "):
             parts = line.split()
-            return int(parts[2]), int(parts[3])
+            return int(parts[2]), int(parts[3]), rss_kib, disk
     raise RuntimeError(f"unexpected output from {bin_path}: {out}")
 
 def fmt_ops(ops, ns):
@@ -71,35 +95,51 @@ def fmt_ops(ops, ns):
 def fmt_lat(ops, ns):
     per = ns / ops
     if per >= 1e6:
-        return f"{per/1e6:6.2f} ms"
+        return f"{per/1e6:5.2f}ms"
     if per >= 1e3:
-        return f"{per/1e3:6.2f} us"
-    return f"{per:6.0f} ns"
+        return f"{per/1e3:5.2f}us"
+    return f"{per:5.0f}ns"
 
-header = f"{'Workload':<18} | {'Pebble (ops/s)':>14} {'(lat/op)':>10} | {'tampdb (ops/s)':>14} {'(lat/op)':>10} | {'Ratio (tamp/peb)':>16}"
+def fmt_mb(kib):
+    return f"{kib/1024.0:5.1f}M"
+
+def fmt_disk(b):
+    if b >= 1024 * 1024:
+        return f"{b/(1024.0*1024.0):5.1f}M"
+    return f"{b/1024.0:5.0f}K"
+
+header = (
+    f"{'Workload':<16} | {'Pebble ops/s':>12} {'lat':>8} {'RSS':>6} {'Disk':>6} | "
+    f"{'tampdb ops/s':>12} {'lat':>8} {'RSS':>6} {'Disk':>6} | {'Speed':>6}"
+)
 print(header)
 print("-" * len(header))
 
 for wl in workloads:
-    peb_ns = []
-    tamp_ns = []
+    peb_ns, tamp_ns = [], []
+    peb_rss, tamp_rss = [], []
+    peb_disk, tamp_disk = [], []
     ops = 0
     for r in range(runs):
-        # Alternate run order each trial to avoid warm-cache bias.
         if r % 2 == 0:
-            ops, pns = run_one(pebble_bin, wl, f"peb_{r}")
-            _, tns = run_one(tamp_bin, wl, f"tamp_{r}")
+            ops, pns, prss, pdisk = run_one(pebble_bin, wl, f"peb_{r}")
+            _, tns, trss, tdisk = run_one(tamp_bin, wl, f"tamp_{r}")
         else:
-            ops, tns = run_one(tamp_bin, wl, f"tamp_{r}")
-            _, pns = run_one(pebble_bin, wl, f"peb_{r}")
-        peb_ns.append(pns)
-        tamp_ns.append(tns)
+            ops, tns, trss, tdisk = run_one(tamp_bin, wl, f"tamp_{r}")
+            _, pns, prss, pdisk = run_one(pebble_bin, wl, f"peb_{r}")
+        peb_ns.append(pns); tamp_ns.append(tns)
+        peb_rss.append(prss); tamp_rss.append(trss)
+        peb_disk.append(pdisk); tamp_disk.append(tdisk)
 
     p_med = statistics.median(peb_ns)
     t_med = statistics.median(tamp_ns)
-    ratio = p_med / t_med  # >1.0 means tampdb is faster
+    p_rss = statistics.median(peb_rss)
+    t_rss = statistics.median(tamp_rss)
+    p_dsk = statistics.median(peb_disk)
+    t_dsk = statistics.median(tamp_disk)
+    ratio = p_med / t_med
     print(
-        f"{wl:<18} | {fmt_ops(ops, p_med):>14} {fmt_lat(ops, p_med):>10} | "
-        f"{fmt_ops(ops, t_med):>14} {fmt_lat(ops, t_med):>10} | {ratio:>15.2f}x"
+        f"{wl:<16} | {fmt_ops(ops, p_med):>12} {fmt_lat(ops, p_med):>8} {fmt_mb(p_rss):>6} {fmt_disk(p_dsk):>6} | "
+        f"{fmt_ops(ops, t_med):>12} {fmt_lat(ops, t_med):>8} {fmt_mb(t_rss):>6} {fmt_disk(t_dsk):>6} | {ratio:>5.2f}x"
     )
 PY

@@ -38,6 +38,7 @@ type TableWriter struct {
 	data_block      *BlockBuilder
 	index_block     *BlockBuilder
 	top_index_block *BlockBuilder
+	encoder         BlockEncoder
 	index_parts     i64
 	last_index_sep  []u8
 	bloom           *BloomBuilder
@@ -87,6 +88,13 @@ fn (w *TableWriter) add_index_entry(sep []u8, handle BlockHandle) error {
 
 // Adds a point entry (encoded internal key, value) in strict internal-key order.
 fn (w *TableWriter) add(ikey []u8, val []u8) error {
+	// Flush BEFORE adding if this entry would push a non-empty block over block_size,
+	// keeping 4 KiB blocks <= 4096 bytes so they fit in the 4 KiB BlockCache slot (no 2x rounding!).
+	est_add := len(ikey) + len(val) + 12
+	if !w.data_block.empty() && w.data_block.current_size() + est_add > w.opts.block_size {
+		try w.flush_data_block()
+	}
+
 	if w.pending_index {
 		sep := short_internal_separator(w.last_ikey, ikey)
 		try w.add_index_entry(sep, w.pending_handle)
@@ -126,7 +134,7 @@ fn (w *TableWriter) add_rangedel(rt RangeTombstone) void {
 }
 
 fn (w *TableWriter) write_block(raw []u8, comp Compression) (BlockHandle, error) {
-	framed := try encode_block_with_trailer(raw, comp)
+	framed := try w.encoder.encode(raw, comp)
 	handle := BlockHandle{
 		offset: w.offset,
 		size: u64(len(framed) - block_trailer_size),
@@ -485,6 +493,7 @@ fn (tr *TableReader) close() error {
 }
 
 // Pull iterator over all point entries in an SST (supports both 1-level and 2-level indexes).
+// Embeds index and data BlockIters by value to eliminate per-scan heap allocations.
 type TableIter struct {
 	table        *TableReader
 	top_index_it *BlockIter // non-nil only when table.two_level_index == true
@@ -495,21 +504,21 @@ type TableIter struct {
 	cur_off      u64
 	has_cur      bool
 	iter_err     error
+
+	inline_idx  BlockIter
+	inline_data BlockIter
 }
 
 fn (tr *TableReader) new_iter() (*TableIter, error) {
+	ti := &TableIter{table: tr}
 	if tr.two_level_index {
-		top := try new_block_iter(tr.index_bytes, nil, true)
-		return &TableIter{
-			table: tr,
-			top_index_it: top,
-		}, nil
+		try init_block_iter(&ti.inline_idx, tr.index_bytes, nil, true, nil)
+		ti.top_index_it = &ti.inline_idx
+		return ti, nil
 	}
-	idx := try new_block_iter(tr.index_bytes, nil, true)
-	return &TableIter{
-		table: tr,
-		index_it: idx,
-	}, nil
+	try init_block_iter(&ti.inline_idx, tr.index_bytes, nil, true, nil)
+	ti.index_it = &ti.inline_idx
+	return ti, nil
 }
 
 fn (it *TableIter) close_data() void {
@@ -719,23 +728,17 @@ fn (it *TableIter) load_data_block() bool {
 	if it.has_cur && it.cur_off == h.offset && it.data_it != nil {
 		return true
 	}
-	// Reuse existing BlockIter & its key_buf across block transitions to avoid per-block allocs.
-	var reuse *BlockIter
-	var scratch []u8
+	// Reuse embedded inline_data BlockIter & its buffers across block transitions (zero allocs!).
 	if it.data_it != nil {
-		reuse = it.data_it
-		scratch = reuse.key_buf
-		_ = reuse.close()
+		_ = it.data_it.close()
 		it.data_it = nil
 		it.has_cur = false
-	} else {
-		reuse = &BlockIter{}
 	}
-	if err := it.table.open_data_block_into(reuse, h, scratch); err != nil {
+	if err := it.table.open_data_block_into(&it.inline_data, h, it.inline_data.key_buf); err != nil {
 		it.iter_err = err
 		return false
 	}
-	it.data_it = reuse
+	it.data_it = &it.inline_data
 	it.cur_off = h.offset
 	it.has_cur = true
 	return true
