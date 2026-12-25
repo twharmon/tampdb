@@ -1,0 +1,214 @@
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"task"
+	"testing"
+)
+
+fn test_tx_read_your_own_writes_and_isolation(t *testing.T) void {
+	fs := new_mem_fs()
+	db, err := open("/tx_ryow", Options{fs: fs})
+	t.equal(err, nil, "open")
+	defer db.close()
+
+	t.equal(db.set([]u8("a"), []u8("1")), nil, "seed a")
+	t.equal(db.set([]u8("b"), []u8("2")), nil, "seed b")
+	t.equal(db.set([]u8("c"), []u8("3")), nil, "seed c")
+
+	tx, err := db.begin()
+	t.equal(err, nil, "begin")
+	defer tx.rollback()
+
+	t.equal(tx.set([]u8("b"), []u8("20")), nil, "tx overwrite b")
+	t.equal(tx.delete([]u8("c")), nil, "tx delete c")
+	t.equal(tx.set([]u8("d"), []u8("40")), nil, "tx insert d")
+
+	// Transaction sees its own uncommitted mutations in get() AND scan() (forward & reverse!).
+	v, err := tx.get([]u8("b"))
+	t.equal(err, nil, "tx get b")
+	t.assert(bytes.equal(v, []u8("20")), "tx sees new b")
+	_, err = tx.get([]u8("c"))
+	t.assert(errors.is(err, err_not_found()), "tx sees deleted c")
+
+	it, err := tx.scan(nil, nil)
+	t.equal(err, nil, "tx scan")
+	var fwd []str
+	for ok := it.first(); ok; ok = it.next() {
+		fwd = append(fwd, str(it.key()) + "=" + str(it.value()))
+	}
+	t.equal(len(fwd), 3, "3 live keys in tx")
+	t.equal(fwd[0], "a=1", "fwd 0")
+	t.equal(fwd[1], "b=20", "fwd 1")
+	t.equal(fwd[2], "d=40", "fwd 2")
+
+	var rev []str
+	for ok := it.last(); ok; ok = it.prev() {
+		rev = append(rev, str(it.key()) + "=" + str(it.value()))
+	}
+	t.equal(len(rev), 3, "3 live keys reverse in tx")
+	t.equal(rev[0], "d=40", "rev 0")
+	t.equal(rev[1], "b=20", "rev 1")
+	t.equal(rev[2], "a=1", "rev 2")
+	t.equal(it.close(), nil, "close tx iter")
+
+	// Outside DB does NOT see uncommitted writes yet!
+	out_b, err := db.get([]u8("b"))
+	t.equal(err, nil, "db get b")
+	t.assert(bytes.equal(out_b, []u8("2")), "db still has old b")
+
+	t.equal(tx.commit(), nil, "commit")
+	out_b2, err := db.get([]u8("b"))
+	t.equal(err, nil, "db get b after commit")
+	t.assert(bytes.equal(out_b2, []u8("20")), "db has committed b")
+}
+
+fn test_tx_ssi_point_and_range_conflict_detection(t *testing.T) void {
+	fs := new_mem_fs()
+	db, err := open("/tx_conf", Options{fs: fs})
+	t.equal(err, nil, "open")
+	defer db.close()
+
+	t.equal(db.set([]u8("acct:1"), []u8("100")), nil, "seed acct 1")
+	t.equal(db.set([]u8("acct:2"), []u8("100")), nil, "seed acct 2")
+
+	// Point read-write conflict.
+	tx1, err := db.begin()
+	t.equal(err, nil, "begin tx1")
+	tx2, err := db.begin()
+	t.equal(err, nil, "begin tx2")
+
+	_, err = tx1.get([]u8("acct:1"))
+	t.equal(err, nil, "tx1 read acct:1")
+	_, err = tx2.get([]u8("acct:1"))
+	t.equal(err, nil, "tx2 read acct:1")
+
+	t.equal(tx1.set([]u8("acct:1"), []u8("90")), nil, "tx1 write")
+	t.equal(tx2.set([]u8("acct:1"), []u8("80")), nil, "tx2 write")
+
+	t.equal(tx1.commit(), nil, "tx1 commits cleanly")
+	c_err := tx2.commit()
+	t.assert(errors.is(c_err, err_conflict()), "tx2 detects conflict")
+
+	// Phantom range-scan conflict: tx3 scans [item:a, item:z), concurrent writer inserts item:m.
+	tx3, err := db.begin()
+	t.equal(err, nil, "begin tx3")
+	it, err := tx3.scan([]u8("item:a"), []u8("item:z"))
+	t.equal(err, nil, "tx3 scan")
+	_ = it.first()
+	t.equal(it.close(), nil, "close scan")
+
+	t.equal(db.set([]u8("item:m"), []u8("phantom")), nil, "concurrent phantom insert")
+	t.equal(tx3.set([]u8("summary"), []u8("0")), nil, "tx3 write summary")
+	c_err3 := tx3.commit()
+	t.assert(errors.is(c_err3, err_conflict()), "tx3 detects range phantom conflict")
+
+	// Non-overlapping concurrent transactions both commit!
+	tx4, err := db.begin()
+	t.equal(err, nil, "begin tx4")
+	tx5, err := db.begin()
+	t.equal(err, nil, "begin tx5")
+	_, _ = tx4.get([]u8("acct:1"))
+	_, _ = tx5.get([]u8("acct:2"))
+	t.equal(tx4.set([]u8("acct:1"), []u8("95")), nil, "tx4 write")
+	t.equal(tx5.set([]u8("acct:2"), []u8("105")), nil, "tx5 write")
+	t.equal(tx4.commit(), nil, "tx4 commits")
+	t.equal(tx5.commit(), nil, "tx5 commits without conflict")
+}
+
+fn test_tx_concurrent_atomic_counter_with_retries(t *testing.T) void {
+	fs := new_mem_fs()
+	db, err := open("/tx_cnt", Options{fs: fs})
+	t.equal(err, nil, "open")
+	defer db.close()
+
+	var zero [8]u8
+	t.equal(db.set([]u8("counter"), zero[:]), nil, "init counter")
+
+	workers := 6
+	increments := 25
+	run_err := task.scope((s task.Scope) error => {
+		for range workers {
+			s.spawn(() error => {
+				for range increments {
+					for {
+						err := db.update((tx *Tx) error => {
+							raw := try tx.get([]u8("counter"))
+							cur := binary.little_endian().u64(raw)
+							var next [8]u8
+							binary.little_endian().put_u64(next[:], cur + 1)
+							return tx.set([]u8("counter"), next[:])
+						})
+						if err == nil {
+							break
+						}
+						if !errors.is(err, err_conflict()) {
+							return err
+						}
+					}
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	t.equal(run_err, nil, "concurrent tx increments")
+
+	raw, err := db.get([]u8("counter"))
+	t.equal(err, nil, "read final counter")
+	got := binary.little_endian().u64(raw)
+	t.equal(got, u64(workers * increments), "exact serializable counter sum")
+}
+
+fn test_online_checkpoint_backup_and_restore(t *testing.T) void {
+	base := t.temp_dir()
+	live_dir := base + "/live"
+	backup_dir := base + "/backup"
+
+	opts := default_options()
+	opts.memtable_size = 4096
+	opts.blob_threshold = 256
+
+	db, err := open(live_dir, opts)
+	t.equal(err, nil, "open live")
+
+	for i := 0; i < 60; i++ {
+		k := []u8(fmt.sprintf("cp-%04d", i))
+		var v []u8
+		if i % 4 == 0 {
+			v = make_blob_payload(fmt.sprintf("cp-blob-%04d:", i), 600)
+		} else {
+			v = []u8(fmt.sprintf("cp-val-%04d", i))
+		}
+		t.equal(db.set(k, v), nil, "seed live")
+	}
+
+	// Take online checkpoint while live DB stays open!
+	t.equal(db.checkpoint(backup_dir), nil, "checkpoint")
+
+	// Mutate live DB AFTER checkpoint; backup must be completely unaffected!
+	t.equal(db.delete_range([]u8("cp-0000"), []u8("cp-0060")), nil, "wipe live")
+	t.equal(db.set([]u8("only-live"), []u8("yes")), nil, "write live only")
+	t.equal(db.compact_range(nil, nil), nil, "compact live")
+	t.equal(db.close(), nil, "close live")
+
+	// Open backup directory as an independent DB and verify every key & blob!
+	bdb, err := open(backup_dir, opts)
+	t.equal(err, nil, "open backup")
+	defer bdb.close()
+
+	for i := 0; i < 60; i++ {
+		k := []u8(fmt.sprintf("cp-%04d", i))
+		got, gerr := bdb.get(k)
+		t.equal(gerr, nil, "backup key exists")
+		if i % 4 == 0 {
+			want := make_blob_payload(fmt.sprintf("cp-blob-%04d:", i), 600)
+			t.assert(bytes.equal(got, want), "backup blob matches")
+		} else {
+			t.assert(bytes.equal(got, []u8(fmt.sprintf("cp-val-%04d", i))), "backup inline matches")
+		}
+	}
+	_, lerr := bdb.get([]u8("only-live"))
+	t.assert(errors.is(lerr, err_not_found()), "post-checkpoint write absent from backup")
+}

@@ -24,7 +24,12 @@ pub type Options struct {
 	pub bloom_bits       i64
 	// Disables Bloom filters on newly written SSTs.
 	pub disable_bloom    bool
-	// Block compression for L2+ SSTs (default: zstd when zero? Use Compression.zstd explicitly or none).
+	// Values >= blob_threshold are stored in separate immutable blob files on flush.
+	// Default: 4096 bytes. Set disable_blobs = true to keep all values inline.
+	pub blob_threshold   i64
+	// Disables value separation into blob files (keeps all values inline in SSTs).
+	pub disable_blobs    bool
+	// Block compression for L2+ SSTs and blob files.
 	pub compression      Compression
 	// Target SST file size during compaction. Default: 16 MiB.
 	pub target_file_size i64
@@ -53,6 +58,7 @@ pub fn default_options() Options {
 		block_size: 4096,
 		cache_size: 64 * 1024 * 1024,
 		bloom_bits: 10,
+		blob_threshold: 4096,
 		compression: Compression.zstd,
 		target_file_size: 16 * 1024 * 1024,
 		base_level_bytes: 64 * 1024 * 1024,
@@ -75,6 +81,11 @@ fn normalize_options(opts Options) Options {
 		opts.bloom_bits = 0
 	} else if opts.bloom_bits <= 0 {
 		opts.bloom_bits = 10
+	}
+	if opts.disable_blobs {
+		opts.blob_threshold = 0
+	} else if opts.blob_threshold <= 0 {
+		opts.blob_threshold = 4096
 	}
 	if opts.target_file_size <= 0 {
 		opts.target_file_size = 16 * 1024 * 1024
@@ -106,6 +117,8 @@ pub type Stats struct {
 	pub flushes      i64
 	pub compactions  i64
 	pub snapshots    i64
+	pub blob_files   i64
+	pub blob_bytes   i64
 }
 
 // Point-in-time MVCC snapshot. Must be closed when no longer needed.
@@ -117,6 +130,7 @@ pub type Snapshot struct {
 
 type WriteReq struct {
 	batch    *WriteBatch
+	tx       *Tx
 	sync     bool
 	notify   *task.Channel<i32>
 	finished bool
@@ -131,6 +145,7 @@ pub type DB struct {
 	lock  FileLock
 	cache *BlockCache
 	tc    *TableCache
+	bc    *BlobCache
 	vset  *VersionSet
 
 	// Guards version pointer, memtable list, snapshots, obsolete files, and scheduling flags.
@@ -145,6 +160,12 @@ pub type DB struct {
 	compacting    bool
 	flushes_done  i64
 	compacts_done i64
+
+	// Optimistic transaction commit-conflict oracle (zero overhead when active_txs == 0).
+	tx_mu          sync.Mutex
+	active_txs     atomic.I32
+	active_tx_seqs []u64
+	commit_log     []CommitRecord
 
 	// WAL and group-commit writer state.
 	write_mu            sync.Mutex
@@ -179,10 +200,12 @@ pub fn open(dir str, opts Options) (*DB, error) {
 
 	cache := new_block_cache(opts.cache_size)
 	tc := new_table_cache(fs, dir, cache, opts.max_open_files)
+	bc := new_blob_cache(fs, dir, opts.max_open_files / 2)
 	vset := new_version_set(fs, dir)
 
 	_, err := vset.recover(!opts.error_if_missing)
 	if err != nil {
+		bc.close()
 		tc.close()
 		cache.close()
 		_ = lock.unlock()
@@ -196,6 +219,7 @@ pub fn open(dir str, opts Options) (*DB, error) {
 		lock: lock,
 		cache: cache,
 		tc: tc,
+		bc: bc,
 		vset: vset,
 		flush_ch: task.channel<i32>(1),
 		compact_ch: task.channel<i32>(1),
@@ -205,6 +229,7 @@ pub fn open(dir str, opts Options) (*DB, error) {
 	// Replay any WAL files with number >= vset.log_num.
 	if err := db.recover_wals(); err != nil {
 		_ = vset.close()
+		bc.close()
 		tc.close()
 		cache.close()
 		_ = lock.unlock()
@@ -216,6 +241,7 @@ pub fn open(dir str, opts Options) (*DB, error) {
 	wal_file, err := fs.create(wal_filename(dir, wal_num))
 	if err != nil {
 		_ = vset.close()
+		bc.close()
 		tc.close()
 		cache.close()
 		_ = lock.unlock()
@@ -224,6 +250,7 @@ pub fn open(dir str, opts Options) (*DB, error) {
 	if err := fs.sync_dir(dir); err != nil {
 		_ = wal_file.close()
 		_ = vset.close()
+		bc.close()
 		tc.close()
 		cache.close()
 		_ = lock.unlock()
@@ -386,6 +413,9 @@ pub fn (db *DB) close() error {
 	}
 	db.mu.unlock()
 
+	if db.bc != nil {
+		db.bc.close()
+	}
 	if db.tc != nil {
 		db.tc.close()
 	}
@@ -479,7 +509,10 @@ fn (db *DB) recover_wals() error {
 
 fn (db *DB) flush_memtable_direct(mem *MemTable, last_seq u64, log_num u64) error {
 	fnum := db.vset.alloc_file_num()
-	meta := try db.write_memtable_to_sst(mem, fnum)
+	meta, blob_meta, err := db.write_memtable_to_sst(mem, fnum, () u64 => db.vset.alloc_file_num())
+	if err != nil {
+		return err
+	}
 	if meta == nil {
 		return nil
 	}
@@ -490,6 +523,9 @@ fn (db *DB) flush_memtable_direct(mem *MemTable, last_seq u64, log_num u64) erro
 		last_seq: last_seq,
 		added: []*FileMeta{meta},
 	}
+	if blob_meta != nil {
+		edit.added_blobs = []*BlobFileMeta{blob_meta}
+	}
 	return db.vset.log_and_apply(&edit)
 }
 
@@ -499,6 +535,7 @@ fn (db *DB) cleanup_orphans() void {
 		return
 	}
 	live_ssts := db.vset.current.live_file_set()
+	live_blobs := db.vset.current.live_blob_set()
 	for _, name := range names {
 		if strings_has_suffix(name, ".tmp") {
 			_ = db.fs.remove(filepath.join(db.dir, name))
@@ -506,6 +543,12 @@ fn (db *DB) cleanup_orphans() void {
 		}
 		if num, ok := parse_numbered_file(name, ".sst"); ok {
 			if !live_ssts[num] {
+				_ = db.fs.remove(filepath.join(db.dir, name))
+			}
+			continue
+		}
+		if num, ok := parse_numbered_file(name, ".blob"); ok {
+			if !live_blobs[num] {
 				_ = db.fs.remove(filepath.join(db.dir, name))
 			}
 			continue
@@ -560,24 +603,35 @@ pub fn (db *DB) apply(batch *WriteBatch, sync bool) error {
 	if batch == nil || batch.len() == 0 {
 		return nil
 	}
+	return db.apply_internal(batch, nil, sync)
+}
 
-	req := &WriteReq{
-		batch: batch,
-		sync: sync,
-		notify: task.channel<i32>(1),
-	}
+fn (db *DB) apply_tx(tx *Tx) error {
+	return db.apply_internal(tx.batch, tx, tx.sync)
+}
+
+fn (db *DB) apply_internal(batch *WriteBatch, tx *Tx, sync bool) error {
+	var req WriteReq
+	req.batch = batch
+	req.tx = tx
+	req.sync = sync
 
 	db.write_mu.lock()
-	db.write_queue = append(db.write_queue, req)
-	for db.write_leader_active && !req.finished {
-		db.write_mu.unlock()
-		_, _ = req.notify.recv()
-		db.write_mu.lock()
-	}
-	if req.finished {
-		err := req.err
-		db.write_mu.unlock()
-		return err
+	if db.write_leader_active {
+		req.notify = task.channel<i32>(1)
+		db.write_queue = append(db.write_queue, &req)
+		for db.write_leader_active && !req.finished {
+			db.write_mu.unlock()
+			_, _ = req.notify.recv()
+			db.write_mu.lock()
+		}
+		if req.finished {
+			err := req.err
+			db.write_mu.unlock()
+			return err
+		}
+	} else {
+		db.write_queue = append(db.write_queue, &req)
 	}
 
 	// Become group-commit leader and drain queued writers.
@@ -586,49 +640,97 @@ pub fn (db *DB) apply(batch *WriteBatch, sync bool) error {
 	db.write_queue = nil
 	db.write_mu.unlock()
 
-	commit_err := db.commit_group(group)
+	db.commit_group(group)
 
-	// Publish result to every writer in the group and wake next queued leader if any.
+	// Publish individual results to every writer in the group and wake next queued leader.
 	db.write_mu.lock()
 	db.write_leader_active = false
+	my_err := req.err
 	for _, r := range group {
-		r.err = commit_err
 		r.finished = true
-		if r != req {
+		if r != &req && r.notify != nil {
 			_, _ = r.notify.try_send(1)
 		}
 	}
-	if len(db.write_queue) > 0 {
+	if len(db.write_queue) > 0 && db.write_queue[0].notify != nil {
 		_, _ = db.write_queue[0].notify.try_send(1)
 	}
 	db.write_mu.unlock()
 
-	return commit_err
+	return my_err
 }
 
-fn (db *DB) commit_group(group []*WriteReq) error {
-	// Ensure room in active memtable + handle backpressure.
-	try db.make_room_for_write()
-
-	// Combine batches into a single WAL record.
-	need_sync := false
-	combined := new_batch()
-	for _, r := range group {
-		if r.sync {
-			need_sync = true
+fn (db *DB) commit_group(group []*WriteReq) void {
+	if err := db.make_room_for_write(); err != nil {
+		for _, r := range group {
+			r.err = err
 		}
-		combined.append_batch(r.batch)
+		return
+	}
+
+	track_commits := db.active_txs.load() > 0
+	var existing_commits []CommitRecord
+	if track_commits {
+		db.tx_mu.lock()
+		existing_commits = slices.clone(db.commit_log)
+		db.tx_mu.unlock()
+	}
+
+	need_sync := false
+	var combined *WriteBatch
+	var accepted []*WriteReq
+	var pending_records []CommitRecord
+
+	// Uncontended single-writer fast path avoids allocating a combined batch copy.
+	if len(group) == 1 && !track_commits && group[0].tx == nil {
+		r := group[0]
+		if r.batch == nil || r.batch.len() == 0 {
+			return
+		}
+		need_sync = r.sync
+		combined = r.batch
+		accepted = group
+	} else {
+		combined = new_batch()
+		for _, r := range group {
+			if r.batch == nil || r.batch.len() == 0 {
+				continue
+			}
+			if r.tx != nil && r.tx.has_conflict(existing_commits, pending_records) {
+				r.err = err_conflict()
+				continue
+			}
+			if r.sync {
+				need_sync = true
+			}
+			combined.append_batch(r.batch)
+			accepted = append(accepted, r)
+			if track_commits {
+				end_seq := db.next_seq + u64(combined.len()) - 1
+				pending_records = append(pending_records, extract_commit_record(r.batch.encode(0), end_seq))
+			}
+		}
+	}
+
+	if len(accepted) == 0 {
+		return
 	}
 
 	base_seq := db.next_seq
 	raw := combined.encode(base_seq)
 
 	if err := db.wal.write_record(raw); err != nil {
-		return err
+		for _, r := range accepted {
+			r.err = err
+		}
+		return
 	}
 	if need_sync {
 		if err := db.wal.sync(); err != nil {
-			return err
+			for _, r := range accepted {
+				r.err = err
+			}
+			return
 		}
 	}
 
@@ -642,18 +744,29 @@ fn (db *DB) commit_group(group []*WriteReq) error {
 		return nil
 	})
 	if err != nil {
-		return err
+		for _, r := range accepted {
+			r.err = err
+		}
+		return
 	}
 
 	last_seq := base_seq + u64(count) - 1
 	db.next_seq = last_seq + 1
+	if len(pending_records) > 0 {
+		db.tx_mu.lock()
+		if db.active_txs.load() > 0 {
+			db.commit_log = append(db.commit_log, ...pending_records)
+		}
+		db.tx_mu.unlock()
+	}
 	db.visible_seq.store(last_seq)
 
 	// Rotate memtable if full after this batch.
 	if active.approx_size() >= db.opts.memtable_size {
-		try db.rotate_memtable()
+		if rerr := db.rotate_memtable(); rerr != nil {
+			db.record_bg_err(rerr)
+		}
 	}
-	return nil
 }
 
 fn (db *DB) make_room_for_write() error {
@@ -823,9 +936,14 @@ fn (db *DB) flush_one_imm() error {
 	fnum := db.vset.alloc_file_num()
 	db.mu.unlock()
 
-	meta, err := db.write_memtable_to_sst(imm, fnum)
+	meta, blob_meta, err := db.write_memtable_to_sst(imm, fnum, () u64 => {
+		db.mu.lock()
+		defer db.mu.unlock()
+		return db.vset.alloc_file_num()
+	})
 
 	var obsolete_ssts []u64
+	var obsolete_blobs []u64
 	var obsolete_wal u64 = 0
 	var new_log_num u64 = 0
 	var need_compact bool = false
@@ -854,12 +972,15 @@ fn (db *DB) flush_one_imm() error {
 		if meta != nil {
 			edit.added = []*FileMeta{meta}
 		}
+		if blob_meta != nil {
+			edit.added_blobs = []*BlobFileMeta{blob_meta}
+		}
 		err = db.vset.log_and_apply(&edit)
 		if err == nil {
 			db.flushes_done++
 			obsolete_wal = imm.log_num
 			new_log_num = db.vset.log_num
-			obsolete_ssts = db.vset.take_unreferenced_obsolete_ssts()
+			obsolete_ssts, obsolete_blobs = db.vset.take_unreferenced_obsolete_files()
 			need_compact = pick_compaction(db.vset.current, db.opts.base_level_bytes) != nil
 		}
 	}
@@ -876,7 +997,7 @@ fn (db *DB) flush_one_imm() error {
 		if obsolete_wal > 0 && obsolete_wal < new_log_num {
 			_ = db.fs.remove(wal_filename(db.dir, obsolete_wal))
 		}
-		db.delete_obsolete_ssts(obsolete_ssts)
+		db.delete_obsolete_files(obsolete_ssts, obsolete_blobs)
 		db.signal_stall_waiters()
 		if need_compact && bg {
 			db.signal_compact()
@@ -885,9 +1006,9 @@ fn (db *DB) flush_one_imm() error {
 	return err
 }
 
-fn (db *DB) write_memtable_to_sst(mem *MemTable, fnum u64) (*FileMeta, error) {
+fn (db *DB) write_memtable_to_sst(mem *MemTable, fnum u64, alloc_num fn() u64) (*FileMeta, *BlobFileMeta, error) {
 	if mem.count() == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	path := sst_filename(db.dir, fnum)
 	wf := try db.fs.create(path)
@@ -898,36 +1019,105 @@ fn (db *DB) write_memtable_to_sst(mem *MemTable, fnum u64) (*FileMeta, error) {
 		compression: Compression.none,
 	})
 
+	var bf WritableFile
+	var bw *BlobWriter
+	var bnum u64 = 0
+	var bpath str = ""
+	thresh := db.opts.blob_threshold
+
+	cleanup := () void => {
+		_ = wf.close()
+		_ = db.fs.remove(path)
+		if bf != nil {
+			_ = bf.close()
+			_ = db.fs.remove(bpath)
+		}
+	}
+
 	it := mem.new_iter()
 	for ok := it.first(); ok; ok = it.next() {
-		if err := tw.add(it.key(), it.value()); err != nil {
-			_ = wf.close()
-			_ = db.fs.remove(path)
-			return nil, err
+		raw_key := it.key()
+		val := it.value()
+		if thresh > 0 && len(val) >= thresh {
+			ik, dec := decode_internal_key(raw_key)
+			if dec && ik.kind == KeyKind.put {
+				if bw == nil {
+					bnum = alloc_num()
+					bpath = blob_filename(db.dir, bnum)
+					f2, berr := db.fs.create(bpath)
+					if berr != nil {
+						cleanup()
+						return nil, nil, berr
+					}
+					bf = f2
+					bw = new_blob_writer(bf, bnum, db.opts.compression)
+				}
+				bh, aerr := bw.add(val)
+				if aerr != nil {
+					cleanup()
+					return nil, nil, aerr
+				}
+				raw_key = InternalKey{user_key: ik.user_key, seq: ik.seq, kind: KeyKind.put_blob}.encode()
+				val = bh.encode()
+			}
+		}
+		if err := tw.add(raw_key, val); err != nil {
+			cleanup()
+			return nil, nil, err
 		}
 	}
 	for _, rt := range mem.fragmented_rangedels() {
 		tw.add_rangedel(rt)
 	}
 
+	var blob_meta *BlobFileMeta
+	if bw != nil {
+		bm, berr := bw.finish()
+		bcerr := bf.close()
+		bf = nil
+		if berr != nil {
+			_ = db.fs.remove(bpath)
+			cleanup()
+			return nil, nil, berr
+		}
+		if bcerr != nil {
+			_ = db.fs.remove(bpath)
+			cleanup()
+			return nil, nil, bcerr
+		}
+		blob_meta = bm
+	}
+
 	summary, err := tw.finish()
 	cerr := wf.close()
 	if err != nil {
 		_ = db.fs.remove(path)
-		return nil, err
+		if blob_meta != nil {
+			_ = db.fs.remove(bpath)
+		}
+		return nil, nil, err
 	}
 	if cerr != nil {
 		_ = db.fs.remove(path)
-		return nil, cerr
+		if blob_meta != nil {
+			_ = db.fs.remove(bpath)
+		}
+		return nil, nil, cerr
 	}
 	if err := db.fs.sync_dir(db.dir); err != nil {
 		_ = db.fs.remove(path)
-		return nil, err
+		if blob_meta != nil {
+			_ = db.fs.remove(bpath)
+		}
+		return nil, nil, err
 	}
 
 	if summary.entry_count == 0 && !summary.has_rangedel {
 		_ = db.fs.remove(path)
-		return nil, nil
+		if blob_meta != nil {
+			_ = db.fs.remove(bpath)
+		}
+		return nil, nil, nil
 	}
 	return &FileMeta{
 		file_num: fnum,
@@ -937,7 +1127,8 @@ fn (db *DB) write_memtable_to_sst(mem *MemTable, fnum u64) (*FileMeta, error) {
 		largest: summary.largest,
 		largest_exclusive: summary.largest_exclusive,
 		has_rangedel: summary.has_rangedel,
-	}, nil
+		blob_refs: summary.blob_refs,
+	}, blob_meta, nil
 }
 
 // --- Compaction execution ---
@@ -964,18 +1155,19 @@ fn (db *DB) run_compaction_step(c *Compaction) error {
 	oldest_snap := db.oldest_snapshot_seq_locked()
 	db.mu.unlock()
 
-	var outputs []*FileMeta
+	var res CompactionResult
 	var run_err error
 
 	if c.is_trivial {
 		moved := c.inputs_src[0].clone()
 		moved.level = c.out_level
-		outputs = []*FileMeta{moved}
+		res.outputs = []*FileMeta{moved}
 	} else {
-		outputs, run_err = execute_compaction(
+		res, run_err = execute_compaction(
 			db.fs,
 			db.dir,
 			db.tc,
+			db.bc,
 			ver,
 			c,
 			oldest_snap,
@@ -990,6 +1182,7 @@ fn (db *DB) run_compaction_step(c *Compaction) error {
 	}
 
 	var obsolete_ssts []u64
+	var obsolete_blobs []u64
 	db.mu.lock()
 	db.compacting = false
 	if run_err == nil {
@@ -1000,9 +1193,11 @@ fn (db *DB) run_compaction_step(c *Compaction) error {
 		for _, f := range c.inputs_dst {
 			edit.deleted = append(edit.deleted, DeletedFile{level: c.out_level, file_num: f.file_num})
 		}
-		for _, f := range outputs {
+		for _, f := range res.outputs {
 			edit.added = append(edit.added, f)
 		}
+		edit.added_blobs = res.added_blobs
+		edit.blob_discards = res.blob_discards
 		run_err = db.vset.log_and_apply(&edit)
 		if run_err == nil {
 			db.compacts_done++
@@ -1011,15 +1206,16 @@ fn (db *DB) run_compaction_step(c *Compaction) error {
 	if ver.unref() {
 		db.vset.remove_dead_version(ver)
 	}
-	obsolete_ssts = db.vset.take_unreferenced_obsolete_ssts()
+	obsolete_ssts, obsolete_blobs = db.vset.take_unreferenced_obsolete_files()
 	db.mu.unlock()
 
-	db.delete_obsolete_ssts(obsolete_ssts)
+	db.delete_obsolete_files(obsolete_ssts, obsolete_blobs)
 	db.signal_stall_waiters()
 	return run_err
 }
 
-// Manually flushes and compacts all levels overlapping [start, end).
+// Manually flushes and compacts all levels overlapping [start, end), and runs
+// any pending blob GC rewrites for fragmented blob files.
 // Pass nil for start or end to leave that side unbounded.
 pub fn (db *DB) compact_range(start []u8, end []u8) error {
 	try db.flush()
@@ -1031,24 +1227,50 @@ pub fn (db *DB) compact_range(start []u8, end []u8) error {
 				return err_closed()
 			}
 			c := pick_manual_compaction(db.vset.current, lvl, start, end)
+			if c != nil {
+				gc_blobs := db.vset.current.fragmented_blobs()
+				if len(gc_blobs) > 0 {
+					c.gc_blobs = gc_blobs
+					if c.is_trivial && file_refs_any_blob(c.inputs_src[0], gc_blobs) {
+						c.is_trivial = false
+					}
+				}
+			}
 			db.mu.unlock()
 			if c == nil {
 				break
 			}
 			try db.run_compaction_step(c)
-			// Avoid infinite loop if a single trivial move or level already drained.
 			if lvl == 0 {
 				break
 			}
 		}
 	}
+	// Run any remaining blob GC compactions (e.g. bottommost level fragmented blobs).
+	for range 64 {
+		db.mu.lock()
+		if db.closed {
+			db.mu.unlock()
+			return err_closed()
+		}
+		c := pick_compaction(db.vset.current, db.opts.base_level_bytes)
+		db.mu.unlock()
+		if c == nil || len(c.gc_blobs) == 0 {
+			break
+		}
+		try db.run_compaction_step(c)
+	}
 	return nil
 }
 
-fn (db *DB) delete_obsolete_ssts(nums []u64) void {
-	for _, fnum := range nums {
+fn (db *DB) delete_obsolete_files(sst_nums []u64, blob_nums []u64) void {
+	for _, fnum := range sst_nums {
 		db.tc.evict(fnum)
 		_ = db.fs.remove(sst_filename(db.dir, fnum))
+	}
+	for _, bnum := range blob_nums {
+		db.bc.evict(bnum)
+		_ = db.fs.remove(blob_filename(db.dir, bnum))
 	}
 }
 
@@ -1079,41 +1301,89 @@ fn (db *DB) release_read_state(ver *Version, mems []*MemTable) void {
 	for _, m := range mems {
 		_ = m.unref()
 	}
-	var obsolete []u64
+	var obs_ssts []u64
+	var obs_blobs []u64
 	db.mu.lock()
 	if ver != nil && ver.unref() {
 		db.vset.remove_dead_version(ver)
-		obsolete = db.vset.take_unreferenced_obsolete_ssts()
+		obs_ssts, obs_blobs = db.vset.take_unreferenced_obsolete_files()
 	}
 	db.mu.unlock()
-	db.delete_obsolete_ssts(obsolete)
+	db.delete_obsolete_files(obs_ssts, obs_blobs)
 }
 
 fn (db *DB) get_at(key []u8, read_seq u64) ([]u8, error) {
-	ver, mems, _, err := db.acquire_read_state()
-	if err != nil {
-		return nil, err
+	// Fast path when no immutable memtables are queued (avoids []*MemTable alloc).
+	db.mu.lock()
+	if db.closed {
+		db.mu.unlock()
+		return nil, err_closed()
 	}
-	defer db.release_read_state(ver, mems)
-
-	for _, m := range mems {
-		st, val, _ := m.get(key, read_seq)
-		if st == LookupStatus.found {
-			return val, nil
+	ver := db.vset.current
+	ver.ref()
+	active := db.mem
+	active.ref()
+	var imms []*MemTable
+	if len(db.imms) > 0 {
+		imms = make([]*MemTable, len(db.imms))
+		for i := 0; i < len(db.imms); i++ {
+			m := db.imms[len(db.imms) - 1 - i]
+			m.ref()
+			imms[i] = m
 		}
-		if st == LookupStatus.deleted {
+	}
+	db.mu.unlock()
+
+	defer db.release_get_state(ver, active, imms)
+
+	st, val, _ := active.get(key, read_seq)
+	if st == LookupStatus.found {
+		return val, nil
+	}
+	if st == LookupStatus.deleted {
+		return nil, err_not_found()
+	}
+	for _, m := range imms {
+		mst, mval, _ := m.get(key, read_seq)
+		if mst == LookupStatus.found {
+			return mval, nil
+		}
+		if mst == LookupStatus.deleted {
 			return nil, err_not_found()
 		}
 	}
 
-	st, val, _, err := ver.get(db.tc, key, read_seq)
+	vst, vval, _, err := ver.get(db.tc, key, read_seq)
 	if err != nil {
 		return nil, err
 	}
-	if st == LookupStatus.found {
-		return val, nil
+	if vst == LookupStatus.found {
+		return vval, nil
+	}
+	if vst == LookupStatus.found_blob {
+		bh, bok := decode_blob_handle(vval)
+		if !bok {
+			return nil, err_corrupt()
+		}
+		return db.bc.read_blob(bh)
 	}
 	return nil, err_not_found()
+}
+
+fn (db *DB) release_get_state(ver *Version, active *MemTable, imms []*MemTable) void {
+	_ = active.unref()
+	for _, m := range imms {
+		_ = m.unref()
+	}
+	var obs_ssts []u64
+	var obs_blobs []u64
+	db.mu.lock()
+	if ver != nil && ver.unref() {
+		db.vset.remove_dead_version(ver)
+		obs_ssts, obs_blobs = db.vset.take_unreferenced_obsolete_files()
+	}
+	db.mu.unlock()
+	db.delete_obsolete_files(obs_ssts, obs_blobs)
 }
 
 // Looks up key and returns an owned copy of its value, or err_not_found().
@@ -1123,18 +1393,32 @@ pub fn (db *DB) get(key []u8) ([]u8, error) {
 }
 
 fn (db *DB) new_iterator_at(start []u8, end []u8, read_seq u64) (*Iterator, error) {
+	return db.new_iterator_with_overlay(start, end, read_seq, nil, read_seq)
+}
+
+fn (db *DB) new_iterator_with_overlay(
+	start []u8,
+	end []u8,
+	db_read_seq u64,
+	overlay *MemTable,
+	effective_read_seq u64,
+) (*Iterator, error) {
 	ver, mems, _, err := db.acquire_read_state()
 	if err != nil {
 		return nil, err
 	}
 
-	var iters []InternalIter
+	var db_iters []InternalIter
 	var raw_rangedels []RangeTombstone
 
 	for _, m := range mems {
-		iters = append(iters, m.new_iter())
+		db_iters = append(db_iters, m.new_iter())
 		if rds := m.fragmented_rangedels(); len(rds) > 0 {
-			raw_rangedels = append(raw_rangedels, ...rds)
+			for _, rt := range rds {
+				if rt.seq <= db_read_seq {
+					raw_rangedels = append(raw_rangedels, rt)
+				}
+			}
 		}
 	}
 
@@ -1145,13 +1429,17 @@ fn (db *DB) new_iterator_at(start []u8, end []u8, read_seq u64) (*Iterator, erro
 		}
 		pti, perr := new_pinned_table_iter(db.tc, f.file_num)
 		if perr != nil {
-			close_all_iters(iters)
+			close_all_iters(db_iters)
 			db.release_read_state(ver, mems)
 			return nil, perr
 		}
-		iters = append(iters, pti)
+		db_iters = append(db_iters, pti)
 		if len(pti.entry.reader.rangedels) > 0 {
-			raw_rangedels = append(raw_rangedels, ...pti.entry.reader.rangedels)
+			for _, rt := range pti.entry.reader.rangedels {
+				if rt.seq <= db_read_seq {
+					raw_rangedels = append(raw_rangedels, rt)
+				}
+			}
 		}
 	}
 
@@ -1164,29 +1452,47 @@ fn (db *DB) new_iterator_at(start []u8, end []u8, read_seq u64) (*Iterator, erro
 				if f.has_rangedel {
 					te, terr := db.tc.get(f.file_num)
 					if terr != nil {
-						close_all_iters(iters)
+						close_all_iters(db_iters)
 						db.release_read_state(ver, mems)
 						return nil, terr
 					}
-					raw_rangedels = append(raw_rangedels, ...te.reader.rangedels)
+					for _, rt := range te.reader.rangedels {
+						if rt.seq <= db_read_seq {
+							raw_rangedels = append(raw_rangedels, rt)
+						}
+					}
 					te.release()
 				}
 			}
 		}
 		if len(lvl_files) > 0 {
-			iters = append(iters, new_level_iter(db.tc, lvl_files))
+			db_iters = append(db_iters, new_level_iter(db.tc, lvl_files))
 		}
+	}
+
+	var top_merge *MergingIter
+	if overlay != nil && overlay.count() > 0 {
+		// Filter DB snapshot entries to seq <= db_read_seq so overlay writes
+		// (at db_read_seq + 1 .. effective_read_seq) cleanly shadow them.
+		db_merge := new_snapshot_filter_iter(new_merging_iter(db_iters), db_read_seq)
+		top_merge = new_merging_iter([]InternalIter{overlay.new_iter(), db_merge})
+		if ords := overlay.fragmented_rangedels(); len(ords) > 0 {
+			raw_rangedels = append(raw_rangedels, ...ords)
+		}
+	} else {
+		top_merge = new_merging_iter(db_iters)
 	}
 
 	return &Iterator{
 		db: db,
 		ver: ver,
 		mems: mems,
-		read_seq: read_seq,
+		read_seq: effective_read_seq,
 		lower: clone_bytes(start),
 		upper: clone_bytes(end),
-		merge: new_merging_iter(iters),
+		merge: top_merge,
 		rangedels: fragment_rangedels(raw_rangedels),
+		dir: iter_dir_forward,
 	}, nil
 }
 
@@ -1272,6 +1578,10 @@ pub fn (db *DB) stats() Stats {
 	st.flushes = db.flushes_done
 	st.compactions = db.compacts_done
 	st.snapshots = len(db.snapshots)
+	st.blob_files = len(v.blobs)
+	for _, bm := range v.blobs {
+		st.blob_bytes += bm.file_size
+	}
 	db.mu.unlock()
 
 	hits, misses, used := db.cache.stats()
@@ -1279,4 +1589,77 @@ pub fn (db *DB) stats() Stats {
 	st.cache_misses = misses
 	st.cache_bytes = used
 	return st
+}
+
+// Creates a consistent, point-in-time backup of the database at dest_dir without
+// blocking reads. Hardlinks immutable SST and blob files when possible (falling
+// back to copying) and writes a self-contained MANIFEST + CURRENT.
+pub fn (db *DB) checkpoint(dest_dir str) error {
+	if db.fs.exists(dest_dir) {
+		return errors.new("tampdb: checkpoint destination already exists")
+	}
+	try db.flush()
+
+	db.mu.lock()
+	if db.closed {
+		db.mu.unlock()
+		return err_closed()
+	}
+	ver := db.vset.current
+	ver.ref()
+	snap_edit := db.vset.snapshot_edit(ver)
+	db.mu.unlock()
+
+	defer db.release_read_state(ver, nil)
+
+	try db.fs.mkdir_all(dest_dir)
+
+	link_or_copy := (src str, dst str) error => {
+		if err := db.fs.link(src, dst); err == nil {
+			return nil
+		}
+		data := try read_all_fs(db.fs, src)
+		wf := try db.fs.create(dst)
+		if err := wf.write(data); err != nil {
+			_ = wf.close()
+			return err
+		}
+		if err := wf.sync(); err != nil {
+			_ = wf.close()
+			return err
+		}
+		return wf.close()
+	}
+
+	for lvl := 0; lvl < num_levels; lvl++ {
+		for _, f := range ver.levels[lvl] {
+			src := sst_filename(db.dir, f.file_num)
+			dst := sst_filename(dest_dir, f.file_num)
+			try link_or_copy(src, dst)
+		}
+	}
+	for bnum := range ver.blobs {
+		src := blob_filename(db.dir, bnum)
+		dst := blob_filename(dest_dir, bnum)
+		try link_or_copy(src, dst)
+	}
+
+	// Write a fresh self-contained MANIFEST-000001 + CURRENT in dest_dir.
+	snap_edit.has_log_num = true
+	snap_edit.log_num = 0
+	mpath := manifest_filename(dest_dir, 1)
+	mf := try db.fs.create(mpath)
+	lw := new_log_writer(mf)
+	if err := lw.write_record(snap_edit.encode()); err != nil {
+		_ = lw.close()
+		return err
+	}
+	if err := lw.sync(); err != nil {
+		_ = lw.close()
+		return err
+	}
+	try lw.close()
+
+	try write_file_atomic_fs(db.fs, dest_dir, "CURRENT", []u8(manifest_basename(1) + "\n"))
+	return db.fs.sync_dir(dest_dir)
 }

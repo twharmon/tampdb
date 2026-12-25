@@ -3,6 +3,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
 )
 
 const sst_magic u64 = 0x74616d7064623031 // "tampdb01"
@@ -23,6 +24,7 @@ type TableSummary struct {
 	largest           []u8 // user key
 	largest_exclusive bool // true if largest comes solely from a rangedel exclusive end
 	has_rangedel      bool
+	blob_refs         []u64
 }
 
 // Sequentially writes an immutable SST file.
@@ -34,6 +36,7 @@ type TableWriter struct {
 	index_block *BlockBuilder
 	bloom       *BloomBuilder
 	rangedels   []RangeTombstone
+	blob_set    map[u64]bool
 
 	pending_index  bool
 	pending_handle BlockHandle
@@ -56,6 +59,7 @@ fn new_table_writer(file WritableFile, opts TableBuildOptions) *TableWriter {
 		data_block: new_block_builder(block_restart_interval),
 		index_block: new_block_builder(1), // no prefix truncation across restart=1 or 16
 		bloom: new_bloom_builder(opts.bloom_bits),
+		blob_set: make(map[u64]bool),
 	}
 }
 
@@ -73,6 +77,13 @@ fn (w *TableWriter) add(ikey []u8, val []u8) error {
 	}
 	w.largest = clone_bytes(uk)
 	w.largest_exclusive = false
+
+	_, kind := split_trailer(internal_trailer(ikey))
+	if kind == KeyKind.put_blob {
+		if bh, ok := decode_blob_handle(val); ok {
+			w.blob_set[bh.file_num] = true
+		}
+	}
 
 	w.bloom.add(uk)
 	w.data_block.add(ikey, val)
@@ -188,6 +199,12 @@ fn (w *TableWriter) finish() (TableSummary, error) {
 	w.offset += u64(sst_footer_size)
 	try w.file.sync()
 
+	var blob_refs []u64
+	for bnum := range w.blob_set {
+		blob_refs = append(blob_refs, bnum)
+	}
+	slices.sort(blob_refs)
+
 	return TableSummary{
 		file_size: i64(w.offset),
 		entry_count: w.entry_count,
@@ -195,6 +212,7 @@ fn (w *TableWriter) finish() (TableSummary, error) {
 		largest: w.largest,
 		largest_exclusive: w.largest_exclusive,
 		has_rangedel: has_rd,
+		blob_refs: blob_refs,
 	}, nil
 }
 
@@ -297,19 +315,25 @@ fn (tr *TableReader) read_raw_block(h BlockHandle) ([]u8, error) {
 	return decode_block_with_trailer(buf)
 }
 
-fn (tr *TableReader) open_data_block(h BlockHandle) (*BlockIter, error) {
+fn (tr *TableReader) open_data_block_into(it *BlockIter, h BlockHandle, key_scratch []u8) error {
 	if tr.cache != nil {
 		if ch := tr.cache.get(tr.file_num, h.offset); ch != nil {
-			return new_block_iter(ch.bytes(), ch, true)
+			return init_block_iter(it, ch.bytes(), ch, true, key_scratch)
 		}
 	}
 	raw := try tr.read_raw_block(h)
 	if tr.cache != nil {
 		if ch := tr.cache.put(tr.file_num, h.offset, raw); ch != nil {
-			return new_block_iter(ch.bytes(), ch, true)
+			return init_block_iter(it, ch.bytes(), ch, true, key_scratch)
 		}
 	}
-	return new_block_iter(raw, nil, true)
+	return init_block_iter(it, raw, nil, true, key_scratch)
+}
+
+fn (tr *TableReader) open_data_block(h BlockHandle) (*BlockIter, error) {
+	it := &BlockIter{}
+	try tr.open_data_block_into(it, h, nil)
+	return it, nil
 }
 
 // Point lookup for user_key at read_seq, checking both Bloom filter, data block,
@@ -325,12 +349,15 @@ fn (tr *TableReader) get(user_key []u8, read_seq u64) (LookupStatus, []u8, u64, 
 		return LookupStatus.not_found, nil, 0, nil
 	}
 
-	idx_it := try new_block_iter(tr.index_bytes, nil, true)
-	defer idx_it.close()
-	seek := InternalKey{user_key: user_key, seq: read_seq, kind: KeyKind.max_kind}.encode()
-	if !idx_it.seek(seek) {
-		if err := idx_it.err(); err != nil {
-			return LookupStatus.not_found, nil, 0, err
+	trailer := make_trailer(read_seq, KeyKind.max_kind)
+
+	var idx_it BlockIter
+	try init_block_iter(&idx_it, tr.index_bytes, nil, true, nil)
+	if !idx_it.seek_parts(user_key, trailer) {
+		ierr := idx_it.err()
+		_ = idx_it.close()
+		if ierr != nil {
+			return LookupStatus.not_found, nil, 0, ierr
 		}
 		if rd_seq > 0 {
 			return LookupStatus.deleted, nil, rd_seq, nil
@@ -339,26 +366,36 @@ fn (tr *TableReader) get(user_key []u8, read_seq u64) (LookupStatus, []u8, u64, 
 	}
 
 	h, _, dec := decode_block_handle(idx_it.value())
+	_ = idx_it.close()
 	if !dec {
 		return LookupStatus.not_found, nil, 0, err_corrupt()
 	}
 
-	data_it := try tr.open_data_block(h)
-	defer data_it.close()
-	if data_it.seek(seek) {
+	var data_it BlockIter
+	try tr.open_data_block_into(&data_it, h, nil)
+	if data_it.seek_parts(user_key, trailer) {
 		ik, ok := decode_internal_key(data_it.key())
 		if ok && bytes.equal(ik.user_key, user_key) {
 			if rd_seq > ik.seq {
+				_ = data_it.close()
 				return LookupStatus.deleted, nil, rd_seq, nil
 			}
 			if ik.kind == KeyKind.delete {
+				_ = data_it.close()
 				return LookupStatus.deleted, nil, ik.seq, nil
 			}
-			return LookupStatus.found, clone_bytes(data_it.value()), ik.seq, nil
+			val := clone_bytes(data_it.value())
+			_ = data_it.close()
+			if ik.kind == KeyKind.put_blob {
+				return LookupStatus.found_blob, val, ik.seq, nil
+			}
+			return LookupStatus.found, val, ik.seq, nil
 		}
 	}
-	if err := data_it.err(); err != nil {
-		return LookupStatus.not_found, nil, 0, err
+	derr := data_it.err()
+	_ = data_it.close()
+	if derr != nil {
+		return LookupStatus.not_found, nil, 0, derr
 	}
 	if rd_seq > 0 {
 		return LookupStatus.deleted, nil, rd_seq, nil
@@ -442,6 +479,21 @@ fn (it *TableIter) first() bool {
 	return it.skip_empty_forward(it.data_it.first())
 }
 
+fn (it *TableIter) last() bool {
+	if it.iter_err != nil {
+		return false
+	}
+	if !it.index_it.last() {
+		it.iter_err = it.index_it.err()
+		it.close_data()
+		return false
+	}
+	if !it.load_data_block() {
+		return false
+	}
+	return it.skip_empty_backward(it.data_it.last())
+}
+
 fn (it *TableIter) seek(target_ikey []u8) bool {
 	if it.iter_err != nil {
 		return false
@@ -457,11 +509,31 @@ fn (it *TableIter) seek(target_ikey []u8) bool {
 	return it.skip_empty_forward(it.data_it.seek(target_ikey))
 }
 
+fn (it *TableIter) seek_lt(target_ikey []u8) bool {
+	if it.iter_err != nil {
+		return false
+	}
+	if it.seek(target_ikey) {
+		return it.prev()
+	}
+	if it.iter_err != nil {
+		return false
+	}
+	return it.last()
+}
+
 fn (it *TableIter) next() bool {
 	if it.iter_err != nil || it.data_it == nil {
 		return false
 	}
 	return it.skip_empty_forward(it.data_it.next())
+}
+
+fn (it *TableIter) prev() bool {
+	if it.iter_err != nil || it.data_it == nil {
+		return false
+	}
+	return it.skip_empty_backward(it.data_it.prev())
 }
 
 fn (it *TableIter) skip_empty_forward(ok bool) bool {
@@ -480,6 +552,26 @@ fn (it *TableIter) skip_empty_forward(ok bool) bool {
 			return false
 		}
 		ok = it.data_it.first()
+	}
+	return true
+}
+
+fn (it *TableIter) skip_empty_backward(ok bool) bool {
+	for !ok {
+		if it.data_it != nil && it.data_it.err() != nil {
+			it.iter_err = it.data_it.err()
+			it.close_data()
+			return false
+		}
+		if !it.index_it.prev() {
+			it.iter_err = it.index_it.err()
+			it.close_data()
+			return false
+		}
+		if !it.load_data_block() {
+			return false
+		}
+		ok = it.data_it.last()
 	}
 	return true
 }

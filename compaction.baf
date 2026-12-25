@@ -8,13 +8,15 @@ const l0_slowdown_trigger i64 = 8
 const l0_stop_trigger i64 = 12
 const level_size_multiplier i64 = 10
 
-// Describes one planned leveled compaction from `level` into `level + 1`.
+// Describes one planned leveled compaction from `level` into `level + 1`
+// (or in-place `level -> level` for bottommost blob GC).
 type Compaction struct {
 	level      i64
 	out_level  i64
 	inputs_src []*FileMeta
 	inputs_dst []*FileMeta
 	is_trivial bool
+	gc_blobs   map[u64]bool
 }
 
 // Computes dynamic level target sizes derived from the bottommost non-empty level
@@ -83,9 +85,51 @@ fn pick_compaction(v *Version, base_level_bytes i64) *Compaction {
 	}
 
 	if best_level < 0 {
+		// Check if any blob file is fragmented (>= 50% discarded) and rewrite an SST referencing it.
+		gc_blobs := v.fragmented_blobs()
+		if len(gc_blobs) > 0 {
+			for lvl := 0; lvl < num_levels; lvl++ {
+				for _, f := range v.levels[lvl] {
+					if file_refs_any_blob(f, gc_blobs) {
+						if lvl < num_levels - 1 {
+							c := build_compaction_for_file(v, lvl, f)
+							c.is_trivial = false
+							c.gc_blobs = gc_blobs
+							return c
+						}
+						// Bottommost level: compact single file in-place to rewrite its blobs.
+						return &Compaction{
+							level: lvl,
+							out_level: lvl,
+							inputs_src: []*FileMeta{f},
+							inputs_dst: nil,
+							is_trivial: false,
+							gc_blobs: gc_blobs,
+						}
+					}
+				}
+			}
+		}
 		return nil
 	}
-	return build_compaction_for_file(v, best_level, v.levels[best_level][0])
+	c := build_compaction_for_file(v, best_level, v.levels[best_level][0])
+	gc_blobs := v.fragmented_blobs()
+	if len(gc_blobs) > 0 {
+		c.gc_blobs = gc_blobs
+		if c.is_trivial && file_refs_any_blob(c.inputs_src[0], gc_blobs) {
+			c.is_trivial = false
+		}
+	}
+	return c
+}
+
+fn file_refs_any_blob(f *FileMeta, blobs map[u64]bool) bool {
+	for _, bnum := range f.blob_refs {
+		if blobs[bnum] {
+			return true
+		}
+	}
+	return false
 }
 
 // Picks a manual compaction covering [start, end) at the first level with overlapping files.
@@ -254,19 +298,26 @@ fn split_rangedels_at(spans []RangeTombstone, split_key []u8) ([]RangeTombstone,
 	return left, right
 }
 
-// Executes a non-trivial compaction, writing output SST files and returning their metadata.
+type CompactionResult struct {
+	outputs       []*FileMeta
+	added_blobs   []*BlobFileMeta
+	blob_discards []BlobDiscardDelta
+}
+
+// Executes a non-trivial compaction, writing output SST files (and any GC-rewritten blobs).
 // Does NOT modify VersionSet (caller applies VersionEdit under DB.mu).
 fn execute_compaction(
 	fs FS,
 	dir str,
 	tc *TableCache,
+	bc *BlobCache,
 	v *Version,
 	c *Compaction,
 	oldest_snap_seq u64,
 	target_file_size i64,
 	opts Options,
 	alloc_file_num fn() u64,
-) ([]*FileMeta, error) {
+) (CompactionResult, error) {
 	if target_file_size <= 0 {
 		target_file_size = 16 * 1024 * 1024
 	}
@@ -280,7 +331,7 @@ fn execute_compaction(
 			pti, err := new_pinned_table_iter(tc, f.file_num)
 			if err != nil {
 				close_all_iters(iters)
-				return nil, err
+				return CompactionResult{}, err
 			}
 			iters = append(iters, pti)
 			if len(pti.entry.reader.rangedels) > 0 {
@@ -294,7 +345,7 @@ fn execute_compaction(
 				te, err := tc.get(f.file_num)
 				if err != nil {
 					close_all_iters(iters)
-					return nil, err
+					return CompactionResult{}, err
 				}
 				raw_rangedels = append(raw_rangedels, ...te.reader.rangedels)
 				te.release()
@@ -309,7 +360,7 @@ fn execute_compaction(
 				te, err := tc.get(f.file_num)
 				if err != nil {
 					close_all_iters(iters)
-					return nil, err
+					return CompactionResult{}, err
 				}
 				raw_rangedels = append(raw_rangedels, ...te.reader.rangedels)
 				te.release()
@@ -336,13 +387,64 @@ fn execute_compaction(
 	}
 
 	var outputs []*FileMeta
+	var added_blobs []*BlobFileMeta
+	discard_map := make(map[u64]i64)
+
 	var cur_file WritableFile
 	var cur_writer *TableWriter
 	var cur_num u64 = 0
 
+	var cur_blob_file WritableFile
+	var cur_blob_writer *BlobWriter
+	var cur_blob_num u64 = 0
+
 	var last_user_key []u8
 	has_last_key := false
 	seen_under_snap := false
+
+	cleanup_all := () void => {
+		cleanup_compaction_files(fs, dir, cur_file, cur_num, outputs)
+		if cur_blob_file != nil {
+			_ = cur_blob_file.close()
+			_ = fs.remove(blob_filename(dir, cur_blob_num))
+		}
+		for _, bm := range added_blobs {
+			_ = fs.remove(blob_filename(dir, bm.file_num))
+		}
+	}
+
+	finish_blob := () error => {
+		if cur_blob_writer == nil {
+			return nil
+		}
+		bm, err := cur_blob_writer.finish()
+		cerr := cur_blob_file.close()
+		cur_blob_writer = nil
+		cur_blob_file = nil
+		if err != nil {
+			_ = fs.remove(blob_filename(dir, cur_blob_num))
+			return err
+		}
+		if cerr != nil {
+			_ = fs.remove(blob_filename(dir, cur_blob_num))
+			return cerr
+		}
+		added_blobs = append(added_blobs, bm)
+		return nil
+	}
+
+	write_gc_blob := (val []u8) (BlobHandle, error) => {
+		if cur_blob_writer != nil && i64(cur_blob_writer.offset) >= target_file_size {
+			try finish_blob()
+		}
+		if cur_blob_writer == nil {
+			cur_blob_num = alloc_file_num()
+			bf := try fs.create(blob_filename(dir, cur_blob_num))
+			cur_blob_file = bf
+			cur_blob_writer = new_blob_writer(bf, cur_blob_num, opts.compression)
+		}
+		return cur_blob_writer.add(val)
+	}
 
 	finish_current := (rd_slice []RangeTombstone) error => {
 		if cur_writer == nil {
@@ -371,6 +473,7 @@ fn execute_compaction(
 			largest: summary.largest,
 			largest_exclusive: summary.largest_exclusive,
 			has_rangedel: summary.has_rangedel,
+			blob_refs: summary.blob_refs,
 		})
 		return nil
 	}
@@ -387,8 +490,8 @@ fn execute_compaction(
 		raw_key := merge.key()
 		ik, dec := decode_internal_key(raw_key)
 		if !dec {
-			cleanup_compaction_files(fs, dir, cur_file, cur_num, outputs)
-			return nil, err_corrupt()
+			cleanup_all()
+			return CompactionResult{}, err_corrupt()
 		}
 
 		same_key := has_last_key && bytes.equal(ik.user_key, last_user_key)
@@ -403,8 +506,8 @@ fn execute_compaction(
 				left_rd, right_rd := split_rangedels_at(remaining_rd, ik.user_key)
 				remaining_rd = right_rd
 				if err := finish_current(left_rd); err != nil {
-					cleanup_compaction_files(fs, dir, cur_file, cur_num, outputs)
-					return nil, err
+					cleanup_all()
+					return CompactionResult{}, err
 				}
 			}
 		}
@@ -428,47 +531,93 @@ fn execute_compaction(
 		}
 
 		if drop {
+			if ik.kind == KeyKind.put_blob {
+				if bh, bok := decode_blob_handle(merge.value()); bok {
+					discard_map[bh.file_num] = discard_map[bh.file_num] + i64(bh.value_size)
+				}
+			}
 			continue
 		}
 
 		if cur_writer == nil {
 			if err := open_next(); err != nil {
-				cleanup_compaction_files(fs, dir, cur_file, cur_num, outputs)
-				return nil, err
+				cleanup_all()
+				return CompactionResult{}, err
 			}
 		}
-		if err := cur_writer.add(raw_key, merge.value()); err != nil {
-			cleanup_compaction_files(fs, dir, cur_file, cur_num, outputs)
-			return nil, err
+
+		out_val := merge.value()
+		// Rewrite blob value into a fresh blob file ONLY if its blob file is slated for GC.
+		if ik.kind == KeyKind.put_blob && len(c.gc_blobs) > 0 {
+			bh, bok := decode_blob_handle(out_val)
+			if !bok {
+				cleanup_all()
+				return CompactionResult{}, err_corrupt()
+			}
+			if c.gc_blobs[bh.file_num] {
+				bval, berr := bc.read_blob(bh)
+				if berr != nil {
+					cleanup_all()
+					return CompactionResult{}, berr
+				}
+				new_bh, werr := write_gc_blob(bval)
+				if werr != nil {
+					cleanup_all()
+					return CompactionResult{}, werr
+				}
+				out_val = new_bh.encode()
+				discard_map[bh.file_num] = discard_map[bh.file_num] + i64(bh.value_size)
+			}
+		}
+
+		if err := cur_writer.add(raw_key, out_val); err != nil {
+			cleanup_all()
+			return CompactionResult{}, err
 		}
 	}
 
 	if err := merge.err(); err != nil {
-		cleanup_compaction_files(fs, dir, cur_file, cur_num, outputs)
-		return nil, err
+		cleanup_all()
+		return CompactionResult{}, err
+	}
+
+	if err := finish_blob(); err != nil {
+		cleanup_all()
+		return CompactionResult{}, err
 	}
 
 	// If any surviving range tombstones remain and no point entries opened a file,
 	// open one file to carry them so deletes are never lost.
 	if cur_writer == nil && len(remaining_rd) > 0 {
 		if err := open_next(); err != nil {
-			cleanup_compaction_files(fs, dir, cur_file, cur_num, outputs)
-			return nil, err
+			cleanup_all()
+			return CompactionResult{}, err
 		}
 	}
 	if cur_writer != nil {
 		if err := finish_current(remaining_rd); err != nil {
-			cleanup_compaction_files(fs, dir, cur_file, cur_num, outputs)
-			return nil, err
+			cleanup_all()
+			return CompactionResult{}, err
 		}
 	}
-	if len(outputs) > 0 {
+	if len(outputs) > 0 || len(added_blobs) > 0 {
 		if err := fs.sync_dir(dir); err != nil {
-			cleanup_compaction_files(fs, dir, nil, 0, outputs)
-			return nil, err
+			cleanup_all()
+			return CompactionResult{}, err
 		}
 	}
-	return outputs, nil
+
+	var discards []BlobDiscardDelta
+	for bnum, delta := range discard_map {
+		if delta > 0 {
+			discards = append(discards, BlobDiscardDelta{file_num: bnum, bytes: delta})
+		}
+	}
+	return CompactionResult{
+		outputs: outputs,
+		added_blobs: added_blobs,
+		blob_discards: discards,
+	}, nil
 }
 
 fn close_all_iters(iters []InternalIter) void {

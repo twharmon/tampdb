@@ -47,6 +47,20 @@ fn (k InternalKey) encode() []u8 {
 	return out
 }
 
+// Encodes k into scratch if it fits (avoiding heap allocation on hot paths).
+fn encode_internal_into(scratch []u8, user_key []u8, seq u64, kind KeyKind) []u8 {
+	need := len(user_key) + internal_trailer_len
+	var out []u8
+	if need <= len(scratch) {
+		out = scratch[:need]
+	} else {
+		out = make([]u8, need)
+	}
+	_ = copy(out, user_key)
+	binary.little_endian().put_u64(out[len(user_key):], make_trailer(seq, kind))
+	return out
+}
+
 fn (k InternalKey) append_to(dst []u8) []u8 {
 	dst = append(dst, ...k.user_key)
 	return binary.little_endian().append_u64(dst, k.trailer())
@@ -95,6 +109,22 @@ fn compare_internal_raw(a []u8, b []u8) i64 {
 		return -1
 	}
 	if ta < tb {
+		return 1
+	}
+	return 0
+}
+
+// Compares an encoded internal key against (user_key, trailer) without allocating.
+fn compare_internal_parts(raw []u8, user_key []u8, trailer u64) i64 {
+	ua := raw[:len(raw) - internal_trailer_len]
+	if c := bytes.compare(ua, user_key); c != 0 {
+		return c
+	}
+	ta := binary.little_endian().u64(raw[len(ua):])
+	if ta > trailer {
+		return -1
+	}
+	if ta < trailer {
 		return 1
 	}
 	return 0

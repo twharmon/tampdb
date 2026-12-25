@@ -52,6 +52,15 @@ An embedded LSM-tree key-value storage engine written in pure Baf, taking the pr
 - Data blocks use prefix compression with restart points every 16 keys.
 - `FileMeta` bounds (`smallest`, `largest`, `largest_exclusive`) cover both point keys and range-delete endpoints.
 
+### Blob Files (`NNNNNN.blob`)
+- Values `>= blob_threshold` (default `4 KiB`) are separated into immutable `.blob` files during flush, leaving a compact `BlobHandle` (`file_num`, `offset`, `record_size`, `value_size`) in the SST under `KeyKind.put_blob`.
+- Normal L1..Ln compaction copies handles by reference without reading blob bytes, while tracking exact discarded bytes per blob file in `MANIFEST`.
+- Blob files with `>= 50%` garbage are rewritten during compaction; a `.blob` file is unlinked only once zero SSTs across all live `Version`s reference it in `blob_refs`.
+
+### Transactions & Online Checkpoints
+- **Optimistic MVCC (`begin` / `update` / `view`):** Reads observe a fixed snapshot plus uncommitted local writes (via a local overlay `MemTable` supporting forward and reverse scans). On `commit()`, a commit-conflict oracle validates point and range read sets against concurrent commits since `read_seq`, returning `err_conflict()` on conflict and incurring zero tracking overhead when no transactions are active.
+- **Online Checkpoints (`checkpoint(dest_dir)`):** Flushes active data, pins the current `Version`, hardlinks immutable `.sst` and `.blob` files (falling back to copying across devices), and writes a self-contained `MANIFEST-000001` + `CURRENT`.
+
 ## Crash-Safety Invariants
 
 1. Hold `flock(LOCK_EX | LOCK_NB)` on `LOCK` for the lifetime of `DB`.

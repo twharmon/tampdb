@@ -18,6 +18,7 @@ var closed_err = SentinelError{msg: "tampdb: database is closed"}
 var corrupt_err = SentinelError{msg: "tampdb: corrupt data"}
 var locked_err = SentinelError{msg: "tampdb: database is locked by another process"}
 var invalid_arg_err = SentinelError{msg: "tampdb: invalid argument"}
+var conflict_err = SentinelError{msg: "tampdb: transaction conflict"}
 
 // Returns the sentinel error reported when a key does not exist.
 pub fn err_not_found() error {
@@ -42,6 +43,11 @@ pub fn err_locked() error {
 // Returns the sentinel error reported for invalid options or arguments.
 pub fn err_invalid_arg() error {
 	return &invalid_arg_err
+}
+
+// Returns the sentinel error reported when an optimistic transaction conflicts on commit.
+pub fn err_conflict() error {
+	return &conflict_err
 }
 
 const crc_mask_delta u32 = 0xa282ead8

@@ -3,11 +3,17 @@ import (
 	"iter"
 )
 
-// Internal pull cursor over encoded internal keys in ascending internal-key order.
+const iter_dir_forward i32 = 1
+const iter_dir_reverse i32 = -1
+
+// Internal pull cursor over encoded internal keys in internal-key order.
 type InternalIter interface {
 	first() bool
+	last() bool
 	seek(target_ikey []u8) bool
+	seek_lt(target_ikey []u8) bool
 	next() bool
+	prev() bool
 	valid() bool
 	key() []u8
 	value() []u8
@@ -34,11 +40,20 @@ fn new_pinned_table_iter(tc *TableCache, file_num u64) (*PinnedTableIter, error)
 fn (it *PinnedTableIter) first() bool {
 	return it.inner.first()
 }
+fn (it *PinnedTableIter) last() bool {
+	return it.inner.last()
+}
 fn (it *PinnedTableIter) seek(target []u8) bool {
 	return it.inner.seek(target)
 }
+fn (it *PinnedTableIter) seek_lt(target []u8) bool {
+	return it.inner.seek_lt(target)
+}
 fn (it *PinnedTableIter) next() bool {
 	return it.inner.next()
+}
+fn (it *PinnedTableIter) prev() bool {
+	return it.inner.prev()
 }
 fn (it *PinnedTableIter) valid() bool {
 	return it.inner.valid()
@@ -124,6 +139,21 @@ fn (it *LevelIter) skip_empty(ok bool) bool {
 	return true
 }
 
+fn (it *LevelIter) skip_empty_backward(ok bool) bool {
+	for !ok {
+		if it.cur != nil && it.cur.err() != nil {
+			it.iter_err = it.cur.err()
+			it.close_cur()
+			return false
+		}
+		if !it.open_idx(it.idx - 1) {
+			return false
+		}
+		ok = it.cur.last()
+	}
+	return true
+}
+
 fn (it *LevelIter) first() bool {
 	if it.iter_err != nil || len(it.files) == 0 {
 		return false
@@ -132,6 +162,16 @@ fn (it *LevelIter) first() bool {
 		return false
 	}
 	return it.skip_empty(it.cur.first())
+}
+
+fn (it *LevelIter) last() bool {
+	if it.iter_err != nil || len(it.files) == 0 {
+		return false
+	}
+	if !it.open_idx(len(it.files) - 1) {
+		return false
+	}
+	return it.skip_empty_backward(it.cur.last())
 }
 
 fn (it *LevelIter) seek(target_ikey []u8) bool {
@@ -161,11 +201,31 @@ fn (it *LevelIter) seek(target_ikey []u8) bool {
 	return it.skip_empty(it.cur.seek(target_ikey))
 }
 
+fn (it *LevelIter) seek_lt(target_ikey []u8) bool {
+	if it.iter_err != nil || len(it.files) == 0 {
+		return false
+	}
+	if it.seek(target_ikey) {
+		return it.prev()
+	}
+	if it.iter_err != nil {
+		return false
+	}
+	return it.last()
+}
+
 fn (it *LevelIter) next() bool {
 	if it.iter_err != nil || it.cur == nil {
 		return false
 	}
 	return it.skip_empty(it.cur.next())
+}
+
+fn (it *LevelIter) prev() bool {
+	if it.iter_err != nil || it.cur == nil {
+		return false
+	}
+	return it.skip_empty_backward(it.cur.prev())
 }
 
 fn (it *LevelIter) valid() bool {
@@ -195,10 +255,11 @@ fn (it *LevelIter) close() error {
 	return it.iter_err
 }
 
-// K-way min-heap merging iterator over multiple InternalIters.
+// K-way heap merging iterator supporting bidirectional iteration over InternalIters.
 type MergingIter struct {
 	children []InternalIter
 	heap     []i64 // indices into children of currently valid iterators
+	dir      i32
 	iter_err error
 }
 
@@ -206,13 +267,18 @@ fn new_merging_iter(children []InternalIter) *MergingIter {
 	return &MergingIter{
 		children: children,
 		heap: make([]i64, 0, len(children)),
+		dir: iter_dir_forward,
 	}
 }
 
 fn (m *MergingIter) less(i i64, j i64) bool {
 	ci := m.children[m.heap[i]]
 	cj := m.children[m.heap[j]]
-	return compare_internal_raw(ci.key(), cj.key()) < 0
+	cmp := compare_internal_raw(ci.key(), cj.key())
+	if m.dir == iter_dir_reverse {
+		return cmp > 0
+	}
+	return cmp < 0
 }
 
 fn (m *MergingIter) sift_up(i i64) void {
@@ -272,8 +338,20 @@ fn (m *MergingIter) first() bool {
 	if m.iter_err != nil {
 		return false
 	}
+	m.dir = iter_dir_forward
 	for _, c := range m.children {
 		_ = c.first()
+	}
+	return m.rebuild_heap()
+}
+
+fn (m *MergingIter) last() bool {
+	if m.iter_err != nil {
+		return false
+	}
+	m.dir = iter_dir_reverse
+	for _, c := range m.children {
+		_ = c.last()
 	}
 	return m.rebuild_heap()
 }
@@ -282,8 +360,20 @@ fn (m *MergingIter) seek(target_ikey []u8) bool {
 	if m.iter_err != nil {
 		return false
 	}
+	m.dir = iter_dir_forward
 	for _, c := range m.children {
 		_ = c.seek(target_ikey)
+	}
+	return m.rebuild_heap()
+}
+
+fn (m *MergingIter) seek_lt(target_ikey []u8) bool {
+	if m.iter_err != nil {
+		return false
+	}
+	m.dir = iter_dir_reverse
+	for _, c := range m.children {
+		_ = c.seek_lt(target_ikey)
 	}
 	return m.rebuild_heap()
 }
@@ -292,9 +382,59 @@ fn (m *MergingIter) next() bool {
 	if m.iter_err != nil || len(m.heap) == 0 {
 		return false
 	}
+	if m.dir != iter_dir_forward {
+		cur := clone_bytes(m.key())
+		top_idx := m.heap[0]
+		for i, c := range m.children {
+			if i == top_idx {
+				_ = c.next()
+			} else if c.seek(cur) && compare_internal_raw(c.key(), cur) == 0 {
+				_ = c.next()
+			}
+		}
+		m.dir = iter_dir_forward
+		return m.rebuild_heap()
+	}
 	top_idx := m.heap[0]
 	c := m.children[top_idx]
 	if c.next() {
+		m.sift_down(0)
+	} else {
+		if err := c.err(); err != nil {
+			m.iter_err = err
+			m.heap = m.heap[:0]
+			return false
+		}
+		last := len(m.heap) - 1
+		m.heap[0] = m.heap[last]
+		m.heap = m.heap[:last]
+		if len(m.heap) > 0 {
+			m.sift_down(0)
+		}
+	}
+	return len(m.heap) > 0
+}
+
+fn (m *MergingIter) prev() bool {
+	if m.iter_err != nil || len(m.heap) == 0 {
+		return false
+	}
+	if m.dir != iter_dir_reverse {
+		cur := clone_bytes(m.key())
+		top_idx := m.heap[0]
+		for i, c := range m.children {
+			if i == top_idx {
+				_ = c.prev()
+			} else {
+				_ = c.seek_lt(cur)
+			}
+		}
+		m.dir = iter_dir_reverse
+		return m.rebuild_heap()
+	}
+	top_idx := m.heap[0]
+	c := m.children[top_idx]
+	if c.prev() {
 		m.sift_down(0)
 	} else {
 		if err := c.err(); err != nil {
@@ -348,6 +488,83 @@ fn (m *MergingIter) close() error {
 	return first_err
 }
 
+// Filters an InternalIter to yield only entries with seq <= max_seq.
+// Used to compose a transaction's uncommitted local writes over a fixed DB snapshot.
+type SnapshotFilterIter struct {
+	inner   InternalIter
+	max_seq u64
+}
+
+fn new_snapshot_filter_iter(inner InternalIter, max_seq u64) *SnapshotFilterIter {
+	return &SnapshotFilterIter{inner: inner, max_seq: max_seq}
+}
+
+fn (f *SnapshotFilterIter) skip_forward(ok bool) bool {
+	for ok {
+		seq, _ := split_trailer(internal_trailer(f.inner.key()))
+		if seq <= f.max_seq {
+			return true
+		}
+		ok = f.inner.next()
+	}
+	return false
+}
+
+fn (f *SnapshotFilterIter) skip_backward(ok bool) bool {
+	for ok {
+		seq, _ := split_trailer(internal_trailer(f.inner.key()))
+		if seq <= f.max_seq {
+			return true
+		}
+		ok = f.inner.prev()
+	}
+	return false
+}
+
+fn (f *SnapshotFilterIter) first() bool {
+	return f.skip_forward(f.inner.first())
+}
+
+fn (f *SnapshotFilterIter) last() bool {
+	return f.skip_backward(f.inner.last())
+}
+
+fn (f *SnapshotFilterIter) seek(target_ikey []u8) bool {
+	return f.skip_forward(f.inner.seek(target_ikey))
+}
+
+fn (f *SnapshotFilterIter) seek_lt(target_ikey []u8) bool {
+	return f.skip_backward(f.inner.seek_lt(target_ikey))
+}
+
+fn (f *SnapshotFilterIter) next() bool {
+	return f.skip_forward(f.inner.next())
+}
+
+fn (f *SnapshotFilterIter) prev() bool {
+	return f.skip_backward(f.inner.prev())
+}
+
+fn (f *SnapshotFilterIter) valid() bool {
+	return f.inner.valid()
+}
+
+fn (f *SnapshotFilterIter) key() []u8 {
+	return f.inner.key()
+}
+
+fn (f *SnapshotFilterIter) value() []u8 {
+	return f.inner.value()
+}
+
+fn (f *SnapshotFilterIter) err() error {
+	return f.inner.err()
+}
+
+fn (f *SnapshotFilterIter) close() error {
+	return f.inner.close()
+}
+
 // --- Public user-facing MVCC Iterator ---
 
 // Pull iterator over live key/value pairs in ascending key order at a fixed snapshot.
@@ -363,6 +580,7 @@ pub type Iterator struct {
 	rangedels []RangeTombstone // fragmented union of all pinned range tombstones
 	cur_key   []u8
 	cur_val   []u8
+	dir       i32
 	is_valid  bool
 	closed    bool
 	iter_err  error
@@ -392,7 +610,23 @@ fn (it *Iterator) advance_to_live() bool {
 		is_live := ik.kind != KeyKind.delete && rd_seq <= ik.seq
 		var saved_val []u8
 		if is_live {
-			saved_val = clone_bytes(it.merge.value())
+			if ik.kind == KeyKind.put_blob {
+				bh, bok := decode_blob_handle(it.merge.value())
+				if !bok {
+					it.iter_err = err_corrupt()
+					it.is_valid = false
+					return false
+				}
+				bv, berr := it.db.bc.read_blob(bh)
+				if berr != nil {
+					it.iter_err = berr
+					it.is_valid = false
+					return false
+				}
+				saved_val = bv
+			} else {
+				saved_val = clone_bytes(it.merge.value())
+			}
 		}
 
 		// Skip any older versions of saved_key so the next step starts on a fresh key.
@@ -411,8 +645,93 @@ fn (it *Iterator) advance_to_live() bool {
 		if is_live {
 			it.cur_key = saved_key
 			it.cur_val = saved_val
+			it.dir = iter_dir_forward
 			it.is_valid = true
 			return true
+		}
+	}
+	if err := it.merge.err(); err != nil {
+		it.iter_err = err
+	}
+	it.is_valid = false
+	return false
+}
+
+fn (it *Iterator) retreat_to_live() bool {
+	for it.merge.valid() {
+		raw_key := it.merge.key()
+		ik, ok := decode_internal_key(raw_key)
+		if !ok {
+			it.iter_err = err_corrupt()
+			it.is_valid = false
+			return false
+		}
+		if it.lower != nil && bytes.compare(ik.user_key, it.lower) < 0 {
+			it.is_valid = false
+			return false
+		}
+
+		// Walk backward across all versions of target_uk (which arrive in ascending seq order),
+		// capturing the highest visible seq <= read_seq.
+		target_uk := clone_bytes(ik.user_key)
+		has_vis := false
+		var best_seq u64 = 0
+		var best_kind KeyKind = KeyKind.delete
+		var best_raw_val []u8
+
+		for {
+			cur_ik, cok := decode_internal_key(it.merge.key())
+			if !cok {
+				it.iter_err = err_corrupt()
+				it.is_valid = false
+				return false
+			}
+			if cur_ik.seq <= it.read_seq {
+				has_vis = true
+				best_seq = cur_ik.seq
+				best_kind = cur_ik.kind
+				best_raw_val = clone_bytes(it.merge.value())
+			}
+			if !it.merge.prev() {
+				break
+			}
+			if !bytes.equal(internal_user_key(it.merge.key()), target_uk) {
+				break
+			}
+		}
+		if err := it.merge.err(); err != nil {
+			it.iter_err = err
+			it.is_valid = false
+			return false
+		}
+
+		if has_vis {
+			rd_seq := fragmented_max_seq(it.rangedels, target_uk, it.read_seq)
+			if best_kind != KeyKind.delete && rd_seq <= best_seq {
+				var val []u8
+				if best_kind == KeyKind.put_blob {
+					bh, bok := decode_blob_handle(best_raw_val)
+					if !bok {
+						it.iter_err = err_corrupt()
+						it.is_valid = false
+						return false
+					}
+					bv, berr := it.db.bc.read_blob(bh)
+					if berr != nil {
+						it.iter_err = berr
+						it.is_valid = false
+						return false
+					}
+					val = bv
+				} else {
+					val = best_raw_val
+				}
+				it.cur_key = target_uk
+				it.cur_val = val
+				it.dir = iter_dir_reverse
+				it.is_valid = true
+				return true
+			}
 		}
 	}
 	if err := it.merge.err(); err != nil {
@@ -436,6 +755,22 @@ pub fn (it *Iterator) first() bool {
 		return false
 	}
 	return it.advance_to_live()
+}
+
+// Positions the iterator at the last live key within its bounds.
+pub fn (it *Iterator) last() bool {
+	if it.closed || it.iter_err != nil {
+		return false
+	}
+	if it.upper != nil {
+		return it.seek_lt(it.upper)
+	}
+	if !it.merge.last() {
+		it.iter_err = it.merge.err()
+		it.is_valid = false
+		return false
+	}
+	return it.retreat_to_live()
 }
 
 // Positions the iterator at the first live key >= target (clamped to lower bound).
@@ -463,12 +798,64 @@ pub fn (it *Iterator) seek(target []u8) bool {
 	return it.advance_to_live()
 }
 
-// Advances to the next live key.
+// Positions the iterator at the last live key < target (clamped to upper bound).
+pub fn (it *Iterator) seek_lt(target []u8) bool {
+	if it.closed || it.iter_err != nil {
+		return false
+	}
+	eff := target
+	if it.upper != nil && (eff == nil || bytes.compare(eff, it.upper) > 0) {
+		eff = it.upper
+	}
+	if it.lower != nil && eff != nil && bytes.compare(eff, it.lower) <= 0 {
+		it.is_valid = false
+		return false
+	}
+	if eff == nil {
+		return it.last()
+	}
+	// (eff, max_seq, max_kind) is the smallest internal key with user_key == eff,
+	// so seek_lt lands on the largest internal key with user_key < eff.
+	seek_key := InternalKey{user_key: eff, seq: max_seq_num, kind: KeyKind.max_kind}.encode()
+	if !it.merge.seek_lt(seek_key) {
+		it.iter_err = it.merge.err()
+		it.is_valid = false
+		return false
+	}
+	return it.retreat_to_live()
+}
+
+// Advances to the next live key (handles direction switch from reverse cleanly).
 pub fn (it *Iterator) next() bool {
 	if it.closed || it.iter_err != nil || !it.is_valid {
 		return false
 	}
+	if it.dir == iter_dir_reverse {
+		// Re-position strictly after cur_key.
+		saved := clone_bytes(it.cur_key)
+		after := InternalKey{user_key: saved, seq: 0, kind: KeyKind.delete}.encode()
+		if !it.merge.seek(after) {
+			it.iter_err = it.merge.err()
+			it.is_valid = false
+			return false
+		}
+		for it.merge.valid() && bytes.equal(internal_user_key(it.merge.key()), saved) {
+			_ = it.merge.next()
+		}
+		return it.advance_to_live()
+	}
 	return it.advance_to_live()
+}
+
+// Moves backward to the previous live key (handles direction switch from forward cleanly).
+pub fn (it *Iterator) prev() bool {
+	if it.closed || it.iter_err != nil || !it.is_valid {
+		return false
+	}
+	if it.dir == iter_dir_forward {
+		return it.seek_lt(clone_bytes(it.cur_key))
+	}
+	return it.retreat_to_live()
 }
 
 // Reports whether the iterator currently points to a valid entry.

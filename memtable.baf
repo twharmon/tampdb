@@ -131,6 +131,29 @@ fn (m *MemTable) alloc_bytes(size i64) (i64, i64) {
 	return idx, 0
 }
 
+fn (m *MemTable) alloc_node_parts(user_key []u8, trailer u64, val []u8, height i64) u64 {
+	klen := len(user_key) + internal_trailer_len
+	total := node_header_size + height * 8 + klen + len(val)
+	slab_idx, off := m.alloc_bytes(total)
+	slab := m.slabs[slab_idx].load()
+	base := unsafe.slice_ptr(slab.data).add_bytes(off)
+	base.cast<u32>().store(u32(klen))
+	base.add_bytes(4).cast<u32>().store(u32(len(val)))
+	base.add_bytes(8).cast<u32>().store(u32(height))
+	base.add_bytes(12).cast<u32>().store(0)
+
+	key_off := off + node_header_size + height * 8
+	if len(user_key) > 0 {
+		_ = copy(slab.data[key_off:key_off + len(user_key)], user_key)
+	}
+	unsafe.slice_ptr(slab.data).add_bytes(key_off + len(user_key)).cast<u64>().store_unaligned(trailer)
+	val_off := key_off + klen
+	if len(val) > 0 {
+		_ = copy(slab.data[val_off:val_off + len(val)], val)
+	}
+	return pack_node_ref(slab_idx, off)
+}
+
 fn (m *MemTable) alloc_node(ikey []u8, val []u8, height i64) u64 {
 	total := node_header_size + height * 8 + len(ikey) + len(val)
 	slab_idx, off := m.alloc_bytes(total)
@@ -207,14 +230,14 @@ fn (m *MemTable) put_internal(user_key []u8, seq u64, kind KeyKind, val []u8) vo
 		m.add_rangedel(user_key, val, seq)
 		return
 	}
-	ikey := InternalKey{user_key: user_key, seq: seq, kind: kind}.encode()
+	trailer := make_trailer(seq, kind)
 
 	var prev [skiplist_max_height]u64
 	cur := m.head
 	lvl := i64(m.max_height.load()) - 1
 	for {
 		next := m.node_next(cur, lvl)
-		if next != 0 && compare_internal_raw(m.node_key(next), ikey) < 0 {
+		if next != 0 && compare_internal_parts(m.node_key(next), user_key, trailer) < 0 {
 			cur = next
 		} else {
 			prev[lvl] = cur
@@ -234,7 +257,7 @@ fn (m *MemTable) put_internal(user_key []u8, seq u64, kind KeyKind, val []u8) vo
 		m.max_height.store(i32(height))
 	}
 
-	node := m.alloc_node(ikey, val, height)
+	node := m.alloc_node_parts(user_key, trailer, val, height)
 	// Link bottom-up with release stores so concurrent readers never observe
 	// an upper link pointing past an unlinked lower level.
 	for i := 0; i < height; i++ {
@@ -284,11 +307,69 @@ fn (m *MemTable) find_ge(target []u8) u64 {
 	}
 }
 
+// Finds the last node with key < target, or 0 if none.
+fn (m *MemTable) find_lt(target []u8) u64 {
+	cur := m.head
+	lvl := i64(m.max_height.load()) - 1
+	for {
+		next := m.node_next(cur, lvl)
+		if next != 0 && compare_internal_raw(m.node_key(next), target) < 0 {
+			cur = next
+		} else {
+			if lvl == 0 {
+				if cur == m.head {
+					return 0
+				}
+				return cur
+			}
+			lvl--
+		}
+	}
+}
+
+// Finds the last node in the skiplist, or 0 if empty.
+fn (m *MemTable) find_last() u64 {
+	cur := m.head
+	lvl := i64(m.max_height.load()) - 1
+	for {
+		next := m.node_next(cur, lvl)
+		if next != 0 {
+			cur = next
+		} else {
+			if lvl == 0 {
+				if cur == m.head {
+					return 0
+				}
+				return cur
+			}
+			lvl--
+		}
+	}
+}
+
 // Point lookup result for a single layer (memtable or SST).
 type LookupStatus enum u8 {
 	not_found = 0
 	found = 1
 	deleted = 2
+	found_blob = 3
+}
+
+// Finds the first node with key >= (user_key, trailer), or 0 if none (zero allocations).
+fn (m *MemTable) find_ge_parts(user_key []u8, trailer u64) u64 {
+	cur := m.head
+	lvl := i64(m.max_height.load()) - 1
+	for {
+		next := m.node_next(cur, lvl)
+		if next != 0 && compare_internal_parts(m.node_key(next), user_key, trailer) < 0 {
+			cur = next
+		} else {
+			if lvl == 0 {
+				return next
+			}
+			lvl--
+		}
+	}
 }
 
 // Looks up user_key at read_seq inside this memtable, checking both point
@@ -296,8 +377,7 @@ type LookupStatus enum u8 {
 fn (m *MemTable) get(user_key []u8, read_seq u64) (LookupStatus, []u8, u64) {
 	rd_seq := fragmented_max_seq(m.fragmented_rangedels(), user_key, read_seq)
 
-	seek := InternalKey{user_key: user_key, seq: read_seq, kind: KeyKind.max_kind}.encode()
-	node := m.find_ge(seek)
+	node := m.find_ge_parts(user_key, make_trailer(read_seq, KeyKind.max_kind))
 	if node != 0 {
 		rk, rv := m.node_key_val(node)
 		ik, ok := decode_internal_key(rk)
@@ -344,8 +424,20 @@ fn (it *MemIter) first() bool {
 	return it.node != 0
 }
 
+fn (it *MemIter) last() bool {
+	it.node = it.mem.find_last()
+	it.load_current()
+	return it.node != 0
+}
+
 fn (it *MemIter) seek(target_ikey []u8) bool {
 	it.node = it.mem.find_ge(target_ikey)
+	it.load_current()
+	return it.node != 0
+}
+
+fn (it *MemIter) seek_lt(target_ikey []u8) bool {
+	it.node = it.mem.find_lt(target_ikey)
 	it.load_current()
 	return it.node != 0
 }
@@ -355,6 +447,15 @@ fn (it *MemIter) next() bool {
 		return false
 	}
 	it.node = it.mem.node_next(it.node, 0)
+	it.load_current()
+	return it.node != 0
+}
+
+fn (it *MemIter) prev() bool {
+	if it.node == 0 {
+		return false
+	}
+	it.node = it.mem.find_lt(it.ikey)
 	it.load_current()
 	return it.node != 0
 }

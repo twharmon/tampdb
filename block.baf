@@ -180,12 +180,12 @@ type BlockIter struct {
 	iter_err    error
 }
 
-fn new_block_iter(data []u8, handle *CacheHandle, use_internal_cmp bool) (*BlockIter, error) {
+fn init_block_iter(it *BlockIter, data []u8, handle *CacheHandle, use_internal_cmp bool, key_scratch []u8) error {
 	if len(data) < 4 {
 		if handle != nil {
 			handle.release()
 		}
-		return nil, err_corrupt()
+		return err_corrupt()
 	}
 	num_restarts := i64(binary.little_endian().u32(data[len(data) - 4:]))
 	restarts_offset := len(data) - 4 - num_restarts * 4
@@ -193,16 +193,30 @@ fn new_block_iter(data []u8, handle *CacheHandle, use_internal_cmp bool) (*Block
 		if handle != nil {
 			handle.release()
 		}
-		return nil, err_corrupt()
+		return err_corrupt()
 	}
-	return &BlockIter{
-		data: data,
-		handle: handle,
-		restarts_offset: restarts_offset,
-		num_restarts: num_restarts,
-		use_internal_cmp: use_internal_cmp,
-		key_buf: make([]u8, 0, 64),
-	}, nil
+	it.data = data
+	it.handle = handle
+	it.restarts_offset = restarts_offset
+	it.num_restarts = num_restarts
+	it.use_internal_cmp = use_internal_cmp
+	it.offset = 0
+	it.next_offset = 0
+	if key_scratch != nil {
+		it.key_buf = key_scratch[:0]
+	} else {
+		it.key_buf = make([]u8, 0, 64)
+	}
+	it.val = nil
+	it.is_valid = false
+	it.iter_err = nil
+	return nil
+}
+
+fn new_block_iter(data []u8, handle *CacheHandle, use_internal_cmp bool) (*BlockIter, error) {
+	it := &BlockIter{}
+	try init_block_iter(it, data, handle, use_internal_cmp, nil)
+	return it, nil
 }
 
 fn (it *BlockIter) compare_keys(a []u8, b []u8) i64 {
@@ -271,11 +285,73 @@ fn (it *BlockIter) first() bool {
 	return it.parse_entry_at(0)
 }
 
+fn (it *BlockIter) last() bool {
+	if it.restarts_offset == 0 {
+		it.is_valid = false
+		return false
+	}
+	it.key_buf = it.key_buf[:0]
+	off := it.restart_point(it.num_restarts - 1)
+	if !it.parse_entry_at(off) {
+		return false
+	}
+	for it.next_offset < it.restarts_offset {
+		if !it.parse_entry_at(it.next_offset) {
+			return false
+		}
+	}
+	return true
+}
+
 fn (it *BlockIter) next() bool {
 	if !it.is_valid {
 		return false
 	}
 	return it.parse_entry_at(it.next_offset)
+}
+
+fn (it *BlockIter) prev() bool {
+	if !it.is_valid {
+		return false
+	}
+	orig := it.offset
+	if orig == 0 {
+		it.is_valid = false
+		return false
+	}
+	// Binary search for the largest restart point strictly before orig.
+	lo := 0
+	hi := it.num_restarts - 1
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if it.restart_point(mid) < orig {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	it.key_buf = it.key_buf[:0]
+	off := it.restart_point(lo)
+	if !it.parse_entry_at(off) {
+		return false
+	}
+	for it.next_offset < orig {
+		if !it.parse_entry_at(it.next_offset) {
+			return false
+		}
+	}
+	return true
+}
+
+// Seeks to the last entry with key < target.
+fn (it *BlockIter) seek_lt(target []u8) bool {
+	if it.seek(target) {
+		return it.prev()
+	}
+	if it.iter_err != nil {
+		return false
+	}
+	return it.last()
 }
 
 // Seeks to the first entry with key >= target.
@@ -308,6 +384,41 @@ fn (it *BlockIter) seek(target []u8) bool {
 	off := it.restart_point(left)
 	for it.parse_entry_at(off) {
 		if it.compare_keys(it.key_buf, target) >= 0 {
+			return true
+		}
+		off = it.next_offset
+	}
+	return false
+}
+
+// Zero-allocation seek for internal-key blocks comparing against (user_key, trailer).
+fn (it *BlockIter) seek_parts(user_key []u8, trailer u64) bool {
+	if it.restarts_offset == 0 {
+		it.is_valid = false
+		return false
+	}
+	left := 0
+	right := it.num_restarts - 1
+	for left < right {
+		mid := (left + right + 1) / 2
+		off := it.restart_point(mid)
+		k, ok := it.peek_restart_key(off)
+		if !ok {
+			it.iter_err = err_corrupt()
+			it.is_valid = false
+			return false
+		}
+		if compare_internal_parts(k, user_key, trailer) < 0 {
+			left = mid
+		} else {
+			right = mid - 1
+		}
+	}
+
+	it.key_buf = it.key_buf[:0]
+	off := it.restart_point(left)
+	for it.parse_entry_at(off) {
+		if compare_internal_parts(it.key_buf, user_key, trailer) >= 0 {
 			return true
 		}
 		off = it.next_offset

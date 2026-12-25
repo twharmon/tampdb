@@ -23,6 +23,7 @@ type FileMeta struct {
 	largest           []u8
 	largest_exclusive bool
 	has_rangedel      bool
+	blob_refs         []u64
 }
 
 fn (f *FileMeta) clone() *FileMeta {
@@ -34,6 +35,7 @@ fn (f *FileMeta) clone() *FileMeta {
 		largest: clone_bytes(f.largest),
 		largest_exclusive: f.largest_exclusive,
 		has_rangedel: f.has_rangedel,
+		blob_refs: slices.clone(f.blob_refs),
 	}
 }
 
@@ -278,12 +280,16 @@ fn (tc *TableCache) close() void {
 
 type Version struct {
 	levels [num_levels][]*FileMeta
+	blobs  map[u64]*BlobFileMeta
 	refs   atomic.I32
 	vset   *VersionSet
 }
 
 fn new_version(vset *VersionSet) *Version {
-	v := &Version{vset: vset}
+	v := &Version{
+		blobs: make(map[u64]*BlobFileMeta),
+		vset: vset,
+	}
 	v.refs.store(1)
 	return v
 }
@@ -321,6 +327,28 @@ fn (v *Version) live_file_set() map[u64]bool {
 		}
 	}
 	return live
+}
+
+fn (v *Version) live_blob_set() map[u64]bool {
+	live := make(map[u64]bool)
+	for lvl := 0; lvl < num_levels; lvl++ {
+		for _, f := range v.levels[lvl] {
+			for _, bnum := range f.blob_refs {
+				live[bnum] = true
+			}
+		}
+	}
+	return live
+}
+
+fn (v *Version) fragmented_blobs() map[u64]bool {
+	out := make(map[u64]bool)
+	for bnum, bm := range v.blobs {
+		if bm.is_fragmented() {
+			out[bnum] = true
+		}
+	}
+	return out
 }
 
 // Looks up user_key at read_seq across all SST levels in this immutable Version.
@@ -405,10 +433,19 @@ const edit_tag_next_file_num u64 = 2
 const edit_tag_last_seq u64 = 3
 const edit_tag_add_file u64 = 4
 const edit_tag_del_file u64 = 5
+const edit_tag_add_blob u64 = 6
+const edit_tag_del_blob u64 = 7
+const edit_tag_blob_discard u64 = 8
+const edit_tag_add_file_blobs u64 = 9
 
 type DeletedFile struct {
 	level    i64
 	file_num u64
+}
+
+type BlobDiscardDelta struct {
+	file_num u64
+	bytes    i64
 }
 
 type VersionEdit struct {
@@ -420,6 +457,9 @@ type VersionEdit struct {
 	last_seq          u64
 	added             []*FileMeta
 	deleted           []DeletedFile
+	added_blobs       []*BlobFileMeta
+	deleted_blobs     []u64
+	blob_discards     []BlobDiscardDelta
 }
 
 fn (e *VersionEdit) encode() []u8 {
@@ -458,6 +498,30 @@ fn (e *VersionEdit) encode() []u8 {
 		out = append(out, ...f.smallest)
 		out = binary.append_uvarint(out, u64(len(f.largest)))
 		out = append(out, ...f.largest)
+		if len(f.blob_refs) > 0 {
+			out = binary.append_uvarint(out, edit_tag_add_file_blobs)
+			out = binary.append_uvarint(out, f.file_num)
+			out = binary.append_uvarint(out, u64(len(f.blob_refs)))
+			for _, bnum := range f.blob_refs {
+				out = binary.append_uvarint(out, bnum)
+			}
+		}
+	}
+	for _, b := range e.added_blobs {
+		out = binary.append_uvarint(out, edit_tag_add_blob)
+		out = binary.append_uvarint(out, b.file_num)
+		out = binary.append_uvarint(out, u64(b.file_size))
+		out = binary.append_uvarint(out, u64(b.value_bytes))
+		out = binary.append_uvarint(out, u64(b.discarded_bytes))
+	}
+	for _, bnum := range e.deleted_blobs {
+		out = binary.append_uvarint(out, edit_tag_del_blob)
+		out = binary.append_uvarint(out, bnum)
+	}
+	for _, d := range e.blob_discards {
+		out = binary.append_uvarint(out, edit_tag_blob_discard)
+		out = binary.append_uvarint(out, d.file_num)
+		out = binary.append_uvarint(out, u64(d.bytes))
 	}
 	return out
 }
@@ -553,6 +617,78 @@ fn decode_version_edit(src []u8) (VersionEdit, error) {
 				largest_exclusive: (flags & 1) != 0,
 				has_rangedel: (flags & 2) != 0,
 			})
+		} else if tag == edit_tag_add_file_blobs {
+			fnum, n1 := binary.uvarint(src[pos:])
+			if n1 <= 0 {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += n1
+			cnt, n2 := binary.uvarint(src[pos:])
+			if n2 <= 0 {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += n2
+			refs := make([]u64, 0, i64(cnt))
+			for range i64(cnt) {
+				bnum, n3 := binary.uvarint(src[pos:])
+				if n3 <= 0 {
+					return VersionEdit{}, err_corrupt()
+				}
+				pos += n3
+				refs = append(refs, bnum)
+			}
+			for i := len(e.added) - 1; i >= 0; i-- {
+				if e.added[i].file_num == fnum {
+					e.added[i].blob_refs = refs
+					break
+				}
+			}
+		} else if tag == edit_tag_add_blob {
+			bnum, n1 := binary.uvarint(src[pos:])
+			if n1 <= 0 {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += n1
+			fsz, n2 := binary.uvarint(src[pos:])
+			if n2 <= 0 {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += n2
+			vbytes, n3 := binary.uvarint(src[pos:])
+			if n3 <= 0 {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += n3
+			dbytes, n4 := binary.uvarint(src[pos:])
+			if n4 <= 0 {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += n4
+			e.added_blobs = append(e.added_blobs, &BlobFileMeta{
+				file_num: bnum,
+				file_size: i64(fsz),
+				value_bytes: i64(vbytes),
+				discarded_bytes: i64(dbytes),
+			})
+		} else if tag == edit_tag_del_blob {
+			bnum, n1 := binary.uvarint(src[pos:])
+			if n1 <= 0 {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += n1
+			e.deleted_blobs = append(e.deleted_blobs, bnum)
+		} else if tag == edit_tag_blob_discard {
+			bnum, n1 := binary.uvarint(src[pos:])
+			if n1 <= 0 {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += n1
+			delta, n2 := binary.uvarint(src[pos:])
+			if n2 <= 0 {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += n2
+			e.blob_discards = append(e.blob_discards, BlobDiscardDelta{file_num: bnum, bytes: i64(delta)})
 		} else {
 			return VersionEdit{}, err_corrupt()
 		}
@@ -568,6 +704,7 @@ type VersionSet struct {
 	current         *Version
 	live_versions   []*Version // versions with refs > 0 (for safe obsolete file GC)
 	obsolete_ssts   map[u64]bool
+	obsolete_blobs  map[u64]bool
 	next_file_num   u64
 	manifest_num    u64
 	manifest_writer *LogWriter
@@ -581,6 +718,7 @@ fn new_version_set(fs FS, dir str) *VersionSet {
 		fs: fs,
 		dir: dir,
 		obsolete_ssts: make(map[u64]bool),
+		obsolete_blobs: make(map[u64]bool),
 		next_file_num: 2, // 1 reserved for initial MANIFEST
 		manifest_num: 1,
 		log_num: 0,
@@ -646,6 +784,36 @@ fn (vs *VersionSet) apply_to_version(base *Version, edit *VersionEdit) *Version 
 		}
 		next.levels[lvl] = files
 	}
+
+	// Copy and update blob metadata.
+	for bnum, bm := range base.blobs {
+		next.blobs[bnum] = bm.clone()
+	}
+	for _, b := range edit.added_blobs {
+		next.blobs[b.file_num] = b.clone()
+	}
+	for _, d := range edit.blob_discards {
+		if bm, ok := next.blobs[d.file_num]; ok {
+			bm.discarded_bytes += d.bytes
+			if bm.discarded_bytes > bm.value_bytes {
+				bm.discarded_bytes = bm.value_bytes
+			}
+		}
+	}
+	for _, bnum := range edit.deleted_blobs {
+		delete(next.blobs, bnum)
+	}
+	// Automatically drop metadata for blobs no longer referenced by any SST in `next`.
+	ref_blobs := next.live_blob_set()
+	var unref []u64
+	for bnum := range next.blobs {
+		if !ref_blobs[bnum] {
+			unref = append(unref, bnum)
+		}
+	}
+	for _, bnum := range unref {
+		delete(next.blobs, bnum)
+	}
 	return next
 }
 
@@ -661,6 +829,9 @@ fn (vs *VersionSet) snapshot_edit(v *Version) VersionEdit {
 		for _, f := range v.levels[lvl] {
 			e.added = append(e.added, f.clone())
 		}
+	}
+	for _, bm := range v.blobs {
+		e.added_blobs = append(e.added_blobs, bm.clone())
 	}
 	return e
 }
@@ -753,6 +924,11 @@ fn (vs *VersionSet) recover(create_if_missing bool) (bool, error) {
 				vs.next_file_num = f.file_num + 1
 			}
 		}
+		for _, b := range edit.added_blobs {
+			if b.file_num >= vs.next_file_num {
+				vs.next_file_num = b.file_num + 1
+			}
+		}
 	}
 
 	if mnum >= vs.next_file_num {
@@ -805,13 +981,20 @@ fn (vs *VersionSet) log_and_apply(edit *VersionEdit) error {
 		}
 	}
 
-	// Mark deleted SSTs as candidates for obsolete cleanup once no live version needs them.
+	// Mark deleted SSTs and unreferenced blobs as obsolete cleanup candidates.
 	for _, d := range edit.deleted {
 		vs.obsolete_ssts[d.file_num] = true
 	}
-	// If an added file reuses a number (never happens, defensive), remove from obsolete.
 	for _, f := range edit.added {
 		delete(vs.obsolete_ssts, f.file_num)
+	}
+	for bnum := range vs.current.blobs {
+		if _, still_live := next.blobs[bnum]; !still_live {
+			vs.obsolete_blobs[bnum] = true
+		}
+	}
+	for _, b := range edit.added_blobs {
+		delete(vs.obsolete_blobs, b.file_num)
 	}
 
 	old := vs.current
@@ -832,30 +1015,43 @@ fn (vs *VersionSet) remove_dead_version(dead *Version) void {
 	}
 }
 
-// Returns obsolete SST file numbers that are no longer referenced by ANY live Version.
+// Returns obsolete SST and blob file numbers no longer referenced by ANY live Version.
 // Caller holds DB.mu.
-fn (vs *VersionSet) take_unreferenced_obsolete_ssts() []u64 {
-	if len(vs.obsolete_ssts) == 0 {
-		return nil
+fn (vs *VersionSet) take_unreferenced_obsolete_files() ([]u64, []u64) {
+	var ready_ssts []u64
+	var ready_blobs []u64
+	if len(vs.obsolete_ssts) == 0 && len(vs.obsolete_blobs) == 0 {
+		return nil, nil
 	}
-	referenced := make(map[u64]bool)
+	ref_ssts := make(map[u64]bool)
+	ref_blobs := make(map[u64]bool)
 	for _, v := range vs.live_versions {
 		for lvl := 0; lvl < num_levels; lvl++ {
 			for _, f := range v.levels[lvl] {
-				referenced[f.file_num] = true
+				ref_ssts[f.file_num] = true
+				for _, bnum := range f.blob_refs {
+					ref_blobs[bnum] = true
+				}
 			}
 		}
 	}
-	var ready []u64
 	for fnum := range vs.obsolete_ssts {
-		if !referenced[fnum] {
-			ready = append(ready, fnum)
+		if !ref_ssts[fnum] {
+			ready_ssts = append(ready_ssts, fnum)
 		}
 	}
-	for _, fnum := range ready {
+	for _, fnum := range ready_ssts {
 		delete(vs.obsolete_ssts, fnum)
 	}
-	return ready
+	for bnum := range vs.obsolete_blobs {
+		if !ref_blobs[bnum] {
+			ready_blobs = append(ready_blobs, bnum)
+		}
+	}
+	for _, bnum := range ready_blobs {
+		delete(vs.obsolete_blobs, bnum)
+	}
+	return ready_ssts, ready_blobs
 }
 
 fn (vs *VersionSet) close() error {

@@ -1,0 +1,298 @@
+import (
+	"bytes"
+	"iter"
+	"slices"
+)
+
+// Half-open user-key range tracked for optimistic transaction conflict detection.
+type KeyRange struct {
+	start []u8 // nil = unbounded below
+	end   []u8 // nil = unbounded above
+}
+
+fn key_in_range(key []u8, r KeyRange) bool {
+	if r.start != nil && bytes.compare(key, r.start) < 0 {
+		return false
+	}
+	if r.end != nil && bytes.compare(key, r.end) >= 0 {
+		return false
+	}
+	return true
+}
+
+fn ranges_overlap(a KeyRange, b KeyRange) bool {
+	if a.end != nil && b.start != nil && bytes.compare(a.end, b.start) <= 0 {
+		return false
+	}
+	if b.end != nil && a.start != nil && bytes.compare(b.end, a.start) <= 0 {
+		return false
+	}
+	return true
+}
+
+// Compact footprint of one committed batch, retained only while transactions
+// older than commit_seq remain open.
+type CommitRecord struct {
+	commit_seq u64
+	keys       [][]u8
+	ranges     []KeyRange
+}
+
+fn extract_commit_record(raw_batch []u8, commit_seq u64) CommitRecord {
+	rec := CommitRecord{commit_seq: commit_seq}
+	_, _, _ = decode_batch(raw_batch, (_ u64, kind KeyKind, k []u8, v []u8) error => {
+		if kind == KeyKind.range_delete {
+			rec.ranges = append(rec.ranges, KeyRange{
+				start: clone_bytes(k),
+				end: clone_bytes(v),
+			})
+		} else {
+			rec.keys = append(rec.keys, clone_bytes(k))
+		}
+		return nil
+	})
+	return rec
+}
+
+// Optimistic MVCC read-write transaction with Serializable Snapshot Isolation (SSI).
+//
+// Reads observe a consistent snapshot plus the transaction's own uncommitted writes.
+// On commit(), tampdb checks whether any concurrent write committed after begin()
+// touched any key or range read by this transaction, returning err_conflict() if so.
+// Always call commit() or rollback() (e.g., `defer tx.rollback()`).
+pub type Tx struct {
+	db          *DB
+	snap        *Snapshot
+	read_seq    u64
+	local_seq   u64
+	local_mem   *MemTable
+	batch       *WriteBatch
+	read_keys   map[str]bool
+	read_ranges []KeyRange
+	sync        bool
+	done        bool
+}
+
+// Starts a new optimistic MVCC read-write transaction.
+pub fn (db *DB) begin() (*Tx, error) {
+	snap := try db.snapshot()
+	db.tx_mu.lock()
+	db.active_tx_seqs = append(db.active_tx_seqs, snap.seq)
+	_ = db.active_txs.add(1)
+	db.tx_mu.unlock()
+
+	return &Tx{
+		db: db,
+		snap: snap,
+		read_seq: snap.seq,
+		local_seq: snap.seq,
+		local_mem: new_memtable(0),
+		batch: new_batch(),
+		read_keys: make(map[str]bool),
+		sync: db.opts.sync_writes,
+	}, nil
+}
+
+// Runs body inside a read-only snapshot and closes the snapshot automatically.
+pub fn (db *DB) view(body fn(*Snapshot) error) error {
+	snap := try db.snapshot()
+	defer snap.close()
+	return body(snap)
+}
+
+// Runs body inside a read-write transaction, committing if body returns nil
+// and rolling back on any error.
+pub fn (db *DB) update(body fn(*Tx) error) error {
+	tx := try db.begin()
+	defer tx.rollback()
+	try body(tx)
+	return tx.commit()
+}
+
+// Overrides whether commit() waits for fdatasync on the WAL.
+pub fn (tx *Tx) set_sync(sync bool) void {
+	tx.sync = sync
+}
+
+// Reads key at the transaction's snapshot, observing uncommitted writes in this tx.
+pub fn (tx *Tx) get(key []u8) ([]u8, error) {
+	if tx.done {
+		return nil, err_closed()
+	}
+	tx.read_keys[str(key)] = true
+
+	// Check uncommitted local writes first.
+	if tx.local_mem.count() > 0 {
+		st, val, _ := tx.local_mem.get(key, tx.local_seq)
+		if st == LookupStatus.found {
+			return val, nil
+		}
+		if st == LookupStatus.deleted {
+			return nil, err_not_found()
+		}
+	}
+	return tx.db.get_at(key, tx.read_seq)
+}
+
+// Buffers a key/value put in this transaction.
+pub fn (tx *Tx) set(key []u8, val []u8) error {
+	if tx.done {
+		return err_closed()
+	}
+	tx.local_seq++
+	tx.local_mem.put_internal(key, tx.local_seq, KeyKind.put, val)
+	tx.batch.set(key, val)
+	return nil
+}
+
+// Buffers a point deletion in this transaction.
+pub fn (tx *Tx) delete(key []u8) error {
+	if tx.done {
+		return err_closed()
+	}
+	tx.local_seq++
+	tx.local_mem.put_internal(key, tx.local_seq, KeyKind.delete, nil)
+	tx.batch.delete(key)
+	return nil
+}
+
+// Buffers a half-open range deletion [start, end) in this transaction.
+pub fn (tx *Tx) delete_range(start []u8, end []u8) error {
+	if tx.done {
+		return err_closed()
+	}
+	if bytes.compare(start, end) >= 0 {
+		return nil
+	}
+	tx.local_seq++
+	tx.local_mem.put_internal(start, tx.local_seq, KeyKind.range_delete, end)
+	tx.batch.delete_range(start, end)
+	return nil
+}
+
+// Opens a bidirectional iterator over [start, end) observing both the transaction's
+// snapshot and its uncommitted writes. Records [start, end) for conflict detection.
+pub fn (tx *Tx) scan(start []u8, end []u8) (*Iterator, error) {
+	if tx.done {
+		return nil, err_closed()
+	}
+	tx.read_ranges = append(tx.read_ranges, KeyRange{
+		start: clone_bytes(start),
+		end: clone_bytes(end),
+	})
+	return tx.db.new_iterator_with_overlay(start, end, tx.read_seq, tx.local_mem, tx.local_seq)
+}
+
+// Returns a fallible push iterator over [start, end) for `try for k, v := range tx.items(...)`.
+pub fn (tx *Tx) items(start []u8, end []u8) iter.TrySeq2<[]u8, []u8> {
+	it, err := tx.scan(start, end)
+	return iterator_to_try_seq(it, err)
+}
+
+fn (tx *Tx) conflicts_with(rec CommitRecord) bool {
+	if rec.commit_seq <= tx.read_seq {
+		return false
+	}
+	for _, k := range rec.keys {
+		if tx.read_keys[str(k)] {
+			return true
+		}
+		for _, rr := range tx.read_ranges {
+			if key_in_range(k, rr) {
+				return true
+			}
+		}
+	}
+	for _, wr := range rec.ranges {
+		for rk := range tx.read_keys {
+			if key_in_range([]u8(rk), wr) {
+				return true
+			}
+		}
+		for _, rr := range tx.read_ranges {
+			if ranges_overlap(wr, rr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn (tx *Tx) has_conflict(committed []CommitRecord, pending []CommitRecord) bool {
+	if len(tx.read_keys) == 0 && len(tx.read_ranges) == 0 {
+		return false
+	}
+	for _, rec := range committed {
+		if tx.conflicts_with(rec) {
+			return true
+		}
+	}
+	for _, rec := range pending {
+		if tx.conflicts_with(rec) {
+			return true
+		}
+	}
+	return false
+}
+
+fn (tx *Tx) release_tracking() void {
+	if tx.done {
+		return
+	}
+	tx.done = true
+	if tx.snap != nil {
+		tx.snap.close()
+		tx.snap = nil
+	}
+	db := tx.db
+	if db != nil {
+		db.tx_mu.lock()
+		for i, seq := range db.active_tx_seqs {
+			if seq == tx.read_seq {
+				db.active_tx_seqs = slices.delete(db.active_tx_seqs, i, i + 1)
+				break
+			}
+		}
+		remaining := db.active_txs.add(-1)
+		if remaining == 0 {
+			db.commit_log = nil
+		} else {
+			min_seq := db.active_tx_seqs[0]
+			for i := 1; i < len(db.active_tx_seqs); i++ {
+				if db.active_tx_seqs[i] < min_seq {
+					min_seq = db.active_tx_seqs[i]
+				}
+			}
+			kept := db.commit_log[:0]
+			for _, rec := range db.commit_log {
+				if rec.commit_seq > min_seq {
+					kept = append(kept, rec)
+				}
+			}
+			db.commit_log = kept
+		}
+		db.tx_mu.unlock()
+		tx.db = nil
+	}
+}
+
+// Atomically validates conflicts and commits the transaction.
+// Returns err_conflict() if a concurrent write invalidated any read key or range.
+pub fn (tx *Tx) commit() error {
+	if tx.done {
+		return err_closed()
+	}
+	if tx.batch.len() == 0 {
+		tx.release_tracking()
+		return nil
+	}
+	db := tx.db
+	err := db.apply_tx(tx)
+	tx.release_tracking()
+	return err
+}
+
+// Aborts the transaction and releases its snapshot. Safe to call multiple times or after commit().
+pub fn (tx *Tx) rollback() void {
+	tx.release_tracking()
+}

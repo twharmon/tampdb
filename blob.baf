@@ -1,0 +1,310 @@
+import (
+	"atomic"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"sync"
+)
+
+const blob_magic u64 = 0x74616d70626c6f62 // "tampblob"
+const blob_format_version u32 = 1
+const blob_footer_size i64 = 32
+
+fn blob_filename(dir str, num u64) str {
+	return filepath.join(dir, fmt.sprintf("%06d.blob", num))
+}
+
+// Reference stored inline in an SST entry when KeyKind == put_blob.
+type BlobHandle struct {
+	file_num    u64
+	offset      u64
+	record_size u64 // on-disk framed bytes (payload + 5-byte trailer)
+	value_size  u64 // uncompressed value bytes (for exact GC accounting)
+}
+
+fn (h BlobHandle) encode() []u8 {
+	out := make([]u8, 0, 24)
+	out = binary.append_uvarint(out, h.file_num)
+	out = binary.append_uvarint(out, h.offset)
+	out = binary.append_uvarint(out, h.record_size)
+	out = binary.append_uvarint(out, h.value_size)
+	return out
+}
+
+fn decode_blob_handle(src []u8) (BlobHandle, bool) {
+	pos := 0
+	fnum, n1 := binary.uvarint(src[pos:])
+	if n1 <= 0 {
+		return BlobHandle{}, false
+	}
+	pos += n1
+	off, n2 := binary.uvarint(src[pos:])
+	if n2 <= 0 {
+		return BlobHandle{}, false
+	}
+	pos += n2
+	rsz, n3 := binary.uvarint(src[pos:])
+	if n3 <= 0 {
+		return BlobHandle{}, false
+	}
+	pos += n3
+	vsz, n4 := binary.uvarint(src[pos:])
+	if n4 <= 0 {
+		return BlobHandle{}, false
+	}
+	return BlobHandle{
+		file_num: fnum,
+		offset: off,
+		record_size: rsz,
+		value_size: vsz,
+	}, true
+}
+
+// Metadata tracked per immutable blob file in Version & MANIFEST.
+type BlobFileMeta struct {
+	file_num        u64
+	file_size       i64
+	value_bytes     i64
+	discarded_bytes i64
+}
+
+fn (b *BlobFileMeta) clone() *BlobFileMeta {
+	return &BlobFileMeta{
+		file_num: b.file_num,
+		file_size: b.file_size,
+		value_bytes: b.value_bytes,
+		discarded_bytes: b.discarded_bytes,
+	}
+}
+
+fn (b *BlobFileMeta) is_fragmented() bool {
+	return b.value_bytes > 0 && b.discarded_bytes * 2 >= b.value_bytes
+}
+
+// Sequentially writes an immutable blob file for large values (>= blob_threshold).
+type BlobWriter struct {
+	file        WritableFile
+	file_num    u64
+	compression Compression
+	offset      u64
+	entry_count u64
+	value_bytes i64
+}
+
+fn new_blob_writer(file WritableFile, file_num u64, comp Compression) *BlobWriter {
+	return &BlobWriter{
+		file: file,
+		file_num: file_num,
+		compression: comp,
+	}
+}
+
+fn (w *BlobWriter) add(val []u8) (BlobHandle, error) {
+	framed := try encode_block_with_trailer(val, w.compression)
+	handle := BlobHandle{
+		file_num: w.file_num,
+		offset: w.offset,
+		record_size: u64(len(framed)),
+		value_size: u64(len(val)),
+	}
+	try w.file.write(framed)
+	w.offset += u64(len(framed))
+	w.entry_count++
+	w.value_bytes += len(val)
+	return handle, nil
+}
+
+fn (w *BlobWriter) finish() (*BlobFileMeta, error) {
+	var footer [blob_footer_size]u8
+	le := binary.little_endian()
+	le.put_u64(footer[0:8], blob_magic)
+	le.put_u32(footer[8:12], blob_format_version)
+	le.put_u64(footer[12:20], w.entry_count)
+	le.put_u64(footer[20:28], u64(w.value_bytes))
+	le.put_u32(footer[28:32], mask_crc(crc32c(footer[0:28])))
+
+	try w.file.write(footer[:])
+	w.offset += u64(blob_footer_size)
+	try w.file.sync()
+
+	return &BlobFileMeta{
+		file_num: w.file_num,
+		file_size: i64(w.offset),
+		value_bytes: w.value_bytes,
+		discarded_bytes: 0,
+	}, nil
+}
+
+// Random-access reader for an immutable blob file.
+type BlobReader struct {
+	file_num  u64
+	file      ReadableFile
+	file_size i64
+}
+
+fn open_blob(file_num u64, file ReadableFile) (*BlobReader, error) {
+	sz := try file.size()
+	if sz < blob_footer_size {
+		return nil, err_corrupt()
+	}
+	var footer [blob_footer_size]u8
+	n, err := file.read_at(footer[:], sz - blob_footer_size)
+	if (err != nil && !errors.is(err, io.eof())) || n != blob_footer_size {
+		return nil, err_corrupt()
+	}
+	le := binary.little_endian()
+	if le.u64(footer[0:8]) != blob_magic || le.u32(footer[8:12]) != blob_format_version {
+		return nil, err_corrupt()
+	}
+	if unmask_crc(le.u32(footer[28:32])) != crc32c(footer[0:28]) {
+		return nil, err_corrupt()
+	}
+	return &BlobReader{
+		file_num: file_num,
+		file: file,
+		file_size: sz,
+	}, nil
+}
+
+fn (br *BlobReader) read(h BlobHandle) ([]u8, error) {
+	end := i64(h.offset) + i64(h.record_size)
+	if i64(h.offset) < 0 || end > br.file_size - blob_footer_size {
+		return nil, err_corrupt()
+	}
+	buf := make([]u8, i64(h.record_size))
+	n, err := br.file.read_at(buf, i64(h.offset))
+	if (err != nil && !errors.is(err, io.eof())) || n != len(buf) {
+		return nil, err_corrupt()
+	}
+	return decode_block_with_trailer(buf)
+}
+
+fn (br *BlobReader) close() error {
+	if br.file != nil {
+		f := br.file
+		br.file = nil
+		return f.close()
+	}
+	return nil
+}
+
+// Refcounted cache of open BlobReader descriptors.
+type BlobCacheEntry struct {
+	reader *BlobReader
+	refs   atomic.I32
+}
+
+fn (e *BlobCacheEntry) retain() void {
+	_ = e.refs.add(1)
+}
+
+fn (e *BlobCacheEntry) release() void {
+	if e == nil {
+		return
+	}
+	if e.refs.add(-1) == 0 {
+		_ = e.reader.close()
+	}
+}
+
+type BlobCache struct {
+	fs      FS
+	dir     str
+	max_fds i64
+	mu      sync.Mutex
+	entries map[u64]*BlobCacheEntry
+	order   []u64
+}
+
+fn new_blob_cache(fs FS, dir str, max_fds i64) *BlobCache {
+	if max_fds <= 0 {
+		max_fds = 128
+	}
+	return &BlobCache{
+		fs: fs,
+		dir: dir,
+		max_fds: max_fds,
+		entries: make(map[u64]*BlobCacheEntry),
+	}
+}
+
+fn (bc *BlobCache) get(file_num u64) (*BlobCacheEntry, error) {
+	bc.mu.lock()
+	if e, ok := bc.entries[file_num]; ok {
+		e.retain()
+		bc.mu.unlock()
+		return e, nil
+	}
+	bc.mu.unlock()
+
+	f := try bc.fs.open(blob_filename(bc.dir, file_num))
+	br, err := open_blob(file_num, f)
+	if err != nil {
+		_ = f.close()
+		return nil, err
+	}
+
+	var evicted []*BlobCacheEntry
+	bc.mu.lock()
+	if existing, ok := bc.entries[file_num]; ok {
+		existing.retain()
+		bc.mu.unlock()
+		_ = br.close()
+		return existing, nil
+	}
+	entry := &BlobCacheEntry{reader: br}
+	entry.refs.store(2)
+	bc.entries[file_num] = entry
+	bc.order = append(bc.order, file_num)
+	for len(bc.entries) > bc.max_fds && len(bc.order) > 0 {
+		old_num := bc.order[0]
+		bc.order = bc.order[1:]
+		if old_num == file_num {
+			continue
+		}
+		if oe, ok := bc.entries[old_num]; ok {
+			delete(bc.entries, old_num)
+			evicted = append(evicted, oe)
+		}
+	}
+	bc.mu.unlock()
+
+	for _, oe := range evicted {
+		oe.release()
+	}
+	return entry, nil
+}
+
+fn (bc *BlobCache) read_blob(h BlobHandle) ([]u8, error) {
+	e := try bc.get(h.file_num)
+	defer e.release()
+	return e.reader.read(h)
+}
+
+fn (bc *BlobCache) evict(file_num u64) void {
+	bc.mu.lock()
+	e, ok := bc.entries[file_num]
+	if ok {
+		delete(bc.entries, file_num)
+	}
+	bc.mu.unlock()
+	if ok {
+		e.release()
+	}
+}
+
+fn (bc *BlobCache) close() void {
+	var all []*BlobCacheEntry
+	bc.mu.lock()
+	for _, e := range bc.entries {
+		all = append(all, e)
+	}
+	bc.entries = make(map[u64]*BlobCacheEntry)
+	bc.order = nil
+	bc.mu.unlock()
+	for _, e := range all {
+		e.release()
+	}
+}

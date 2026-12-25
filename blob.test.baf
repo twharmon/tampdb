@@ -1,0 +1,126 @@
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"testing"
+)
+
+fn make_blob_payload(tag str, size i64) []u8 {
+	out := make([]u8, size)
+	tbytes := []u8(tag)
+	_ = copy(out, tbytes)
+	for i := len(tbytes); i < size; i++ {
+		out[i] = u8('A' + ((i + len(tbytes)) % 26))
+	}
+	return out
+}
+
+fn test_blob_separation_gc_and_snapshot_safety(t *testing.T) void {
+	fs := new_mem_fs()
+	opts := Options{
+		fs: fs,
+		memtable_size: 8192,
+		block_size: 512,
+		blob_threshold: 512, // values >= 512B go to immutable .blob files
+		target_file_size: 8192,
+		base_level_bytes: 16384,
+		compression: Compression.zstd,
+	}
+
+	db, err := open("/blobs", opts)
+	t.equal(err, nil, "open")
+
+	// Write 20 large blob values (1500B each) + 10 small inline values (32B each).
+	for i := 0; i < 20; i++ {
+		k := []u8(fmt.sprintf("big-%03d", i))
+		v := make_blob_payload(fmt.sprintf("v1-%03d:", i), 1500)
+		t.equal(db.set(k, v), nil, "set big")
+	}
+	for i := 0; i < 10; i++ {
+		k := []u8(fmt.sprintf("sml-%03d", i))
+		v := []u8(fmt.sprintf("inline-%03d", i))
+		t.equal(db.set(k, v), nil, "set small")
+	}
+	t.equal(db.flush(), nil, "flush initial blobs")
+
+	st := db.stats()
+	t.assert(st.blob_files > 0, "blob files created on flush")
+	t.assert(st.blob_bytes > 0, "blob bytes tracked")
+
+	// Capture snapshot BEFORE overwriting 15 of the 20 blobs (75% garbage!).
+	snap, err := db.snapshot()
+	t.equal(err, nil, "snapshot")
+
+	for i := 0; i < 15; i++ {
+		k := []u8(fmt.sprintf("big-%03d", i))
+		v := make_blob_payload(fmt.sprintf("v2-%03d:", i), 1500)
+		t.equal(db.set(k, v), nil, "overwrite big")
+	}
+	t.equal(db.flush(), nil, "flush v2 blobs")
+	t.equal(db.compact_range(nil, nil), nil, "compact while snapshot open")
+
+	// Snapshot MUST still read all original v1 blobs!
+	for i := 0; i < 20; i++ {
+		k := []u8(fmt.sprintf("big-%03d", i))
+		want := make_blob_payload(fmt.sprintf("v1-%03d:", i), 1500)
+		got, gerr := snap.get(k)
+		t.equal(gerr, nil, "snap get big")
+		t.assert(bytes.equal(got, want), "snap big value matches v1")
+	}
+
+	// Now release snapshot and compact again so blob GC rewrites remaining live v1 blobs
+	// and deletes obsolete v1 blob files!
+	snap.close()
+	t.equal(db.compact_range(nil, nil), nil, "compact + blob GC after snap close")
+
+	// Verify live reads & scans across both inline and blob values.
+	for i := 0; i < 20; i++ {
+		k := []u8(fmt.sprintf("big-%03d", i))
+		got, gerr := db.get(k)
+		t.equal(gerr, nil, "get big after GC")
+		var want []u8
+		if i < 15 {
+			want = make_blob_payload(fmt.sprintf("v2-%03d:", i), 1500)
+		} else {
+			want = make_blob_payload(fmt.sprintf("v1-%03d:", i), 1500)
+		}
+		t.assert(bytes.equal(got, want), "big val matches after GC")
+	}
+
+	// Scan all keys via Iterator (resolves blob handles transparently).
+	it, err := db.scan(nil, nil)
+	t.equal(err, nil, "scan")
+	seen := 0
+	for ok := it.first(); ok; ok = it.next() {
+		seen++
+		if bytes.has_prefix(it.key(), []u8("big-")) {
+			t.equal(len(it.value()), 1500, "scanned blob len")
+		}
+	}
+	t.equal(it.err(), nil, "scan err nil")
+	t.equal(it.close(), nil, "scan close")
+	t.equal(seen, 30, "scanned all 30 keys")
+
+	// Delete every big key and compact: all blob files must be reclaimed to 0!
+	t.equal(db.delete_range([]u8("big-000"), []u8("big-999")), nil, "delete all blobs")
+	t.equal(db.compact_range(nil, nil), nil, "compact empty blobs")
+	st_after := db.stats()
+	t.equal(st_after.blob_files, 0, "all obsolete blob files deleted")
+
+	// Verify small keys survived and crash-snapshot reopen works.
+	t.equal(db.close(), nil, "close")
+	crashed := fs.crash_snapshot()
+	opts2 := opts
+	opts2.fs = crashed
+	db2, err := open("/blobs", opts2)
+	t.equal(err, nil, "reopen after crash")
+	defer db2.close()
+
+	for i := 0; i < 10; i++ {
+		got, gerr := db2.get([]u8(fmt.sprintf("sml-%03d", i)))
+		t.equal(gerr, nil, "small key survived")
+		t.assert(bytes.equal(got, []u8(fmt.sprintf("inline-%03d", i))), "small val survived")
+	}
+	_, berr := db2.get([]u8("big-000"))
+	t.assert(errors.is(berr, err_not_found()), "deleted blob stays deleted")
+}

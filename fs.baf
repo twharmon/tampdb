@@ -34,6 +34,7 @@ pub type FS interface {
 	open_append(path str) (WritableFile, error)
 	remove(path str) error
 	rename(oldpath str, newpath str) error
+	link(oldpath str, newpath str) error
 	mkdir_all(path str) error
 	list(dir str) ([]str, error)
 	stat_size(path str) (i64, error)
@@ -126,6 +127,10 @@ fn (fs *OSFS) remove(path str) error {
 
 fn (fs *OSFS) rename(oldpath str, newpath str) error {
 	return os.rename(oldpath, newpath)
+}
+
+fn (fs *OSFS) link(oldpath str, newpath str) error {
+	return os.link(oldpath, newpath)
 }
 
 fn (fs *OSFS) mkdir_all(path str) error {
@@ -398,6 +403,22 @@ pub fn (fs *MemFS) rename(oldpath str, newpath str) error {
 		return errors.new("memfs: file not found: " + op)
 	}
 	delete(fs.files, op)
+	fs.files[np] = inode
+	return nil
+}
+
+pub fn (fs *MemFS) link(oldpath str, newpath str) error {
+	op := clean_mem_path(oldpath)
+	np := clean_mem_path(newpath)
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	inode, ok := fs.files[op]
+	if !ok {
+		return errors.new("memfs: file not found: " + op)
+	}
+	if _, exists := fs.files[np]; exists {
+		return errors.new("memfs: destination exists: " + np)
+	}
 	fs.files[np] = inode
 	return nil
 }
