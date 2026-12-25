@@ -42,14 +42,18 @@ An embedded LSM-tree key-value storage engine written in pure Baf, taking the pr
 ### SST Format
 ```text
 [ data block 0 .. N-1 ]
-[ filter block (optional, tagged: 1=blocked_bloom, 2=reserved_ribbon) ]
+[ filter block (optional, tagged: 1=blocked_bloom, 2=ribbon) ]
 [ rangedel block (optional, pre-fragmented non-overlapping spans) ]
-[ index block ]
+[ index partition blocks (when 2-level index active) ]
+[ index block (or top-level index when footer flag bit 0 is set) ]
 [ metaindex block ]
 [ footer (64 bytes: magic, version, flags, handles, masked_crc32c) ]
 ```
 - Every block has a 5-byte trailer: `compression u8 (0=none, 1=zstd)` + `masked_crc32c u32`.
 - Data blocks use prefix compression with restart points every 16 keys.
+- **Hybrid filters (`FilterPolicy.hybrid`):** 64-byte cache-line blocked Bloom filters on L0/L1 for fast flushes, 64-bit Ribbon filters (8-bit fingerprint, ~0.39% FP) on L2+.
+- **Two-level partitioned index:** automatically activated when an SST's index exceeds `index_block_size`; only the tiny top-level index stays resident while 2nd-level index partitions flow through the off-heap SIEVE `BlockCache`.
+- **L0 sublevels:** `Version` partitions L0 files into the minimum number of non-overlapping sublevels (strictly preserving newer-above-older order for overlapping ranges), enabling $O(\log m)$ binary search on L0 gets and single `LevelIter` scans per sublevel.
 - `FileMeta` bounds (`smallest`, `largest`, `largest_exclusive`) cover both point keys and range-delete endpoints.
 
 ### Blob Files (`NNNNNN.blob`)

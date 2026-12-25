@@ -375,6 +375,10 @@ fn (m *MemTable) find_ge_parts(user_key []u8, trailer u64) u64 {
 // Looks up user_key at read_seq inside this memtable, checking both point
 // entries and range tombstones.
 fn (m *MemTable) get(user_key []u8, read_seq u64) (LookupStatus, []u8, u64) {
+	return m.get_opts(user_key, read_seq, true, nil)
+}
+
+fn (m *MemTable) get_opts(user_key []u8, read_seq u64, copy_val bool, dst []u8) (LookupStatus, []u8, u64) {
 	rd_seq := fragmented_max_seq(m.fragmented_rangedels(), user_key, read_seq)
 
 	node := m.find_ge_parts(user_key, make_trailer(read_seq, KeyKind.max_kind))
@@ -387,6 +391,12 @@ fn (m *MemTable) get(user_key []u8, read_seq u64) (LookupStatus, []u8, u64) {
 			}
 			if ik.kind == KeyKind.delete {
 				return LookupStatus.deleted, nil, ik.seq
+			}
+			if !copy_val {
+				return LookupStatus.found, nil, ik.seq
+			}
+			if dst != nil {
+				return LookupStatus.found, append(dst[:0], ...rv), ik.seq
 			}
 			return LookupStatus.found, clone_bytes(rv), ik.seq
 		}

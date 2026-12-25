@@ -18,11 +18,15 @@ pub type Options struct {
 	pub memtable_size    i64
 	// Uncompressed SST data block size. Default: 4 KiB.
 	pub block_size       i64
+	// Max size of a single SST index partition before switching to a 2-level index. Default: block_size.
+	pub index_block_size i64
 	// Off-heap block cache capacity in bytes. Default: 64 MiB.
 	pub cache_size       i64
-	// Blocked Bloom filter bits per key (ignored if disable_bloom is true). Default: 10.
+	// Blocked Bloom filter bits per key (used when filter_policy builds Bloom filters). Default: 10.
 	pub bloom_bits       i64
-	// Disables Bloom filters on newly written SSTs.
+	// Filter algorithm policy (default: FilterPolicy.hybrid = Bloom on L0/L1, Ribbon on L2+).
+	pub filter_policy    FilterPolicy
+	// Disables all SST filters (equivalent to filter_policy = FilterPolicy.none).
 	pub disable_bloom    bool
 	// Values >= blob_threshold are stored in separate immutable blob files on flush.
 	// Default: 4096 bytes. Set disable_blobs = true to keep all values inline.
@@ -74,10 +78,14 @@ fn normalize_options(opts Options) Options {
 	if opts.block_size <= 0 {
 		opts.block_size = 4096
 	}
+	if opts.index_block_size <= 0 {
+		opts.index_block_size = opts.block_size
+	}
 	if opts.cache_size <= 0 {
 		opts.cache_size = 64 * 1024 * 1024
 	}
-	if opts.disable_bloom {
+	if opts.disable_bloom || opts.filter_policy == FilterPolicy.none {
+		opts.filter_policy = FilterPolicy.none
 		opts.bloom_bits = 0
 	} else if opts.bloom_bits <= 0 {
 		opts.bloom_bits = 10
@@ -105,10 +113,28 @@ fn normalize_options(opts Options) Options {
 	return opts
 }
 
+fn filter_bits_for_level(opts Options) i64 {
+	if opts.filter_policy == FilterPolicy.none {
+		return 0
+	}
+	return opts.bloom_bits
+}
+
+fn use_ribbon_for_level(opts Options, level i64) bool {
+	if opts.filter_policy == FilterPolicy.ribbon {
+		return true
+	}
+	if opts.filter_policy == FilterPolicy.hybrid {
+		return level >= 2
+	}
+	return false
+}
+
 // Point-in-time diagnostic metrics for a DB instance.
 pub type Stats struct {
 	pub level_files  [num_levels]i64
 	pub level_bytes  [num_levels]i64
+	pub l0_sublevels i64
 	pub mem_bytes    i64
 	pub imm_count    i64
 	pub cache_hits   i64
@@ -1015,7 +1041,9 @@ fn (db *DB) write_memtable_to_sst(mem *MemTable, fnum u64, alloc_num fn() u64) (
 	// L0 SSTs stay uncompressed for fast flushes.
 	tw := new_table_writer(wf, TableBuildOptions{
 		block_size: db.opts.block_size,
-		bloom_bits: db.opts.bloom_bits,
+		index_block_size: db.opts.index_block_size,
+		bloom_bits: filter_bits_for_level(db.opts),
+		use_ribbon: use_ribbon_for_level(db.opts, 0),
 		compression: Compression.none,
 	})
 
@@ -1312,12 +1340,12 @@ fn (db *DB) release_read_state(ver *Version, mems []*MemTable) void {
 	db.delete_obsolete_files(obs_ssts, obs_blobs)
 }
 
-fn (db *DB) get_at(key []u8, read_seq u64) ([]u8, error) {
+fn (db *DB) get_at_opts(key []u8, read_seq u64, copy_val bool, dst []u8) (bool, []u8, error) {
 	// Fast path when no immutable memtables are queued (avoids []*MemTable alloc).
 	db.mu.lock()
 	if db.closed {
 		db.mu.unlock()
-		return nil, err_closed()
+		return false, nil, err_closed()
 	}
 	ver := db.vset.current
 	ver.ref()
@@ -1336,38 +1364,77 @@ fn (db *DB) get_at(key []u8, read_seq u64) ([]u8, error) {
 
 	defer db.release_get_state(ver, active, imms)
 
-	st, val, _ := active.get(key, read_seq)
+	st, val, _ := active.get_opts(key, read_seq, copy_val, dst)
 	if st == LookupStatus.found {
-		return val, nil
+		return true, val, nil
 	}
 	if st == LookupStatus.deleted {
-		return nil, err_not_found()
+		return false, nil, nil
 	}
 	for _, m := range imms {
-		mst, mval, _ := m.get(key, read_seq)
+		mst, mval, _ := m.get_opts(key, read_seq, copy_val, dst)
 		if mst == LookupStatus.found {
-			return mval, nil
+			return true, mval, nil
 		}
 		if mst == LookupStatus.deleted {
-			return nil, err_not_found()
+			return false, nil, nil
 		}
 	}
 
-	vst, vval, _, err := ver.get(db.tc, key, read_seq)
+	// For put_blob, pass copy_val=true only if we actually need to decode the handle and fetch the blob.
+	vst, vval, _, err := ver.get_opts(db.tc, key, read_seq, copy_val, dst)
+	if err != nil {
+		return false, nil, err
+	}
+	if vst == LookupStatus.found {
+		return true, vval, nil
+	}
+	if vst == LookupStatus.found_blob {
+		if !copy_val {
+			// Key exists without touching the blob file!
+			return true, nil, nil
+		}
+		bh, bok := decode_blob_handle(vval)
+		if !bok {
+			return false, nil, err_corrupt()
+		}
+		bval := try db.bc.read_blob(bh)
+		if dst != nil {
+			return true, append(dst[:0], ...bval), nil
+		}
+		return true, bval, nil
+	}
+	return false, nil, nil
+}
+
+fn (db *DB) get_at(key []u8, read_seq u64) ([]u8, error) {
+	found, val, err := db.get_at_opts(key, read_seq, true, nil)
 	if err != nil {
 		return nil, err
 	}
-	if vst == LookupStatus.found {
-		return vval, nil
+	if !found {
+		return nil, err_not_found()
 	}
-	if vst == LookupStatus.found_blob {
-		bh, bok := decode_blob_handle(vval)
-		if !bok {
-			return nil, err_corrupt()
-		}
-		return db.bc.read_blob(bh)
+	return val, nil
+}
+
+fn (db *DB) get_into_at(key []u8, read_seq u64, dst []u8) ([]u8, error) {
+	if dst == nil {
+		dst = []u8{}
 	}
-	return nil, err_not_found()
+	found, val, err := db.get_at_opts(key, read_seq, true, dst)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, err_not_found()
+	}
+	return val, nil
+}
+
+fn (db *DB) has_at(key []u8, read_seq u64) (bool, error) {
+	found, _, err := db.get_at_opts(key, read_seq, false, nil)
+	return found, err
 }
 
 fn (db *DB) release_get_state(ver *Version, active *MemTable, imms []*MemTable) void {
@@ -1390,6 +1457,19 @@ fn (db *DB) release_get_state(ver *Version, active *MemTable, imms []*MemTable) 
 pub fn (db *DB) get(key []u8) ([]u8, error) {
 	read_seq := db.visible_seq.load()
 	return db.get_at(key, read_seq)
+}
+
+// Looks up key and writes its value into dst[:0] (reusing dst's backing capacity),
+// returning the resulting slice or err_not_found().
+pub fn (db *DB) get_into(key []u8, dst []u8) ([]u8, error) {
+	read_seq := db.visible_seq.load()
+	return db.get_into_at(key, read_seq, dst)
+}
+
+// Reports whether key exists without copying its value or reading blob files.
+pub fn (db *DB) has(key []u8) (bool, error) {
+	read_seq := db.visible_seq.load()
+	return db.has_at(key, read_seq)
 }
 
 fn (db *DB) new_iterator_at(start []u8, end []u8, read_seq u64) (*Iterator, error) {
@@ -1422,24 +1502,30 @@ fn (db *DB) new_iterator_with_overlay(
 		}
 	}
 
-	// L0 files overlapping [start, end).
-	for _, f := range ver.levels[0] {
-		if !file_overlaps_range(f, start, end, true) {
-			continue
-		}
-		pti, perr := new_pinned_table_iter(db.tc, f.file_num)
-		if perr != nil {
-			close_all_iters(db_iters)
-			db.release_read_state(ver, mems)
-			return nil, perr
-		}
-		db_iters = append(db_iters, pti)
-		if len(pti.entry.reader.rangedels) > 0 {
-			for _, rt := range pti.entry.reader.rangedels {
-				if rt.seq <= db_read_seq {
-					raw_rangedels = append(raw_rangedels, rt)
+	// L0 sublevels: each sublevel is strictly non-overlapping and becomes a single LevelIter.
+	for _, sub := range ver.l0_sublevels {
+		var sub_files []*FileMeta
+		for _, f := range sub {
+			if file_overlaps_range(f, start, end, true) {
+				sub_files = append(sub_files, f)
+				if f.has_rangedel {
+					te, terr := db.tc.get(f.file_num)
+					if terr != nil {
+						close_all_iters(db_iters)
+						db.release_read_state(ver, mems)
+						return nil, terr
+					}
+					for _, rt := range te.reader.rangedels {
+						if rt.seq <= db_read_seq {
+							raw_rangedels = append(raw_rangedels, rt)
+						}
+					}
+					te.release()
 				}
 			}
+		}
+		if len(sub_files) > 0 {
+			db_iters = append(db_iters, new_level_iter(db.tc, sub_files))
 		}
 	}
 
@@ -1530,6 +1616,22 @@ pub fn (s *Snapshot) get(key []u8) ([]u8, error) {
 	return s.db.get_at(key, s.seq)
 }
 
+// Looks up key as of this snapshot, reusing dst[:0].
+pub fn (s *Snapshot) get_into(key []u8, dst []u8) ([]u8, error) {
+	if s.closed || s.db == nil {
+		return nil, err_closed()
+	}
+	return s.db.get_into_at(key, s.seq, dst)
+}
+
+// Reports whether key exists as of this snapshot without copying its value.
+pub fn (s *Snapshot) has(key []u8) (bool, error) {
+	if s.closed || s.db == nil {
+		return false, err_closed()
+	}
+	return s.db.has_at(key, s.seq)
+}
+
 // Opens a pull iterator over [start, end) as of this snapshot.
 pub fn (s *Snapshot) scan(start []u8, end []u8) (*Iterator, error) {
 	if s.closed || s.db == nil {
@@ -1571,6 +1673,7 @@ pub fn (db *DB) stats() Stats {
 		st.level_files[lvl] = len(v.levels[lvl])
 		st.level_bytes[lvl] = v.level_bytes(lvl)
 	}
+	st.l0_sublevels = len(v.l0_sublevels)
 	if db.mem != nil {
 		st.mem_bytes = db.mem.approx_size()
 	}

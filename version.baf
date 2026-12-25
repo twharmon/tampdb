@@ -279,10 +279,48 @@ fn (tc *TableCache) close() void {
 // --- Immutable refcounted Version ---
 
 type Version struct {
-	levels [num_levels][]*FileMeta
-	blobs  map[u64]*BlobFileMeta
-	refs   atomic.I32
-	vset   *VersionSet
+	levels       [num_levels][]*FileMeta
+	l0_sublevels [][]*FileMeta // bottom (0, oldest) to top (len-1, newest); each sorted & non-overlapping
+	blobs        map[u64]*BlobFileMeta
+	refs         atomic.I32
+	vset         *VersionSet
+}
+
+// Partitions L0 files (sorted oldest-to-newest by file_num) into the minimum
+// number of non-overlapping sublevels while preserving strict newer-above-older
+// ordering for every overlapping key range (Pebble sublevel construction).
+fn build_l0_sublevels(l0 []*FileMeta) [][]*FileMeta {
+	if len(l0) == 0 {
+		return nil
+	}
+	var subs [][]*FileMeta
+	for _, f := range l0 {
+		// Scan downward from the top sublevel while f does not overlap any file in sub[s].
+		target := len(subs)
+		for s := len(subs) - 1; s >= 0; s-- {
+			overlaps := false
+			for _, other := range subs[s] {
+				if files_overlap(f, other) {
+					overlaps = true
+					break
+				}
+			}
+			if overlaps {
+				break
+			}
+			target = s
+		}
+		if target == len(subs) {
+			subs = append(subs, []*FileMeta{f})
+		} else {
+			subs[target] = append(subs[target], f)
+		}
+	}
+	// Sort each sublevel by smallest user key so binary search works cleanly.
+	for i := 0; i < len(subs); i++ {
+		slices.sort_func(subs[i], (a, b) => bytes.compare(a.smallest, b.smallest))
+	}
+	return subs
 }
 
 fn new_version(vset *VersionSet) *Version {
@@ -353,15 +391,26 @@ fn (v *Version) fragmented_blobs() map[u64]bool {
 
 // Looks up user_key at read_seq across all SST levels in this immutable Version.
 fn (v *Version) get(tc *TableCache, user_key []u8, read_seq u64) (LookupStatus, []u8, u64, error) {
-	// L0 files can overlap; search newest (highest file_num) first.
-	l0 := v.levels[0]
-	for i := len(l0) - 1; i >= 0; i-- {
-		f := l0[i]
-		if !f.contains_user_key(user_key) {
+	return v.get_opts(tc, user_key, read_seq, true, nil)
+}
+
+fn (v *Version) get_opts(
+	tc *TableCache,
+	user_key []u8,
+	read_seq u64,
+	copy_val bool,
+	dst []u8,
+) (LookupStatus, []u8, u64, error) {
+	// Search L0 sublevels top-down (newest sublevel first) using O(log m) binary search per sublevel.
+	for s := len(v.l0_sublevels) - 1; s >= 0; s-- {
+		sub := v.l0_sublevels[s]
+		idx := find_file_for_key(sub, user_key)
+		if idx < 0 {
 			continue
 		}
+		f := sub[idx]
 		te := try tc.get(f.file_num)
-		st, val, seq, err := te.reader.get(user_key, read_seq)
+		st, val, seq, err := te.reader.get_opts(user_key, read_seq, copy_val, dst)
 		te.release()
 		if err != nil {
 			return LookupStatus.not_found, nil, 0, err
@@ -383,7 +432,7 @@ fn (v *Version) get(tc *TableCache, user_key []u8, read_seq u64) (LookupStatus, 
 		}
 		f := files[idx]
 		te := try tc.get(f.file_num)
-		st, val, seq, err := te.reader.get(user_key, read_seq)
+		st, val, seq, err := te.reader.get_opts(user_key, read_seq, copy_val, dst)
 		te.release()
 		if err != nil {
 			return LookupStatus.not_found, nil, 0, err
@@ -784,6 +833,7 @@ fn (vs *VersionSet) apply_to_version(base *Version, edit *VersionEdit) *Version 
 		}
 		next.levels[lvl] = files
 	}
+	next.l0_sublevels = build_l0_sublevels(next.levels[0])
 
 	// Copy and update blob metadata.
 	for bnum, bm := range base.blobs {

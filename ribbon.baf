@@ -1,0 +1,148 @@
+import (
+	"encoding/binary"
+	"math"
+)
+
+// Standard 64-bit Ribbon filter with 8-bit fingerprints (r = 8).
+//
+// Delivers ~0.39% false-positive rate (2.5x lower than 10-bit Bloom) at ~9.0
+// bits/key (~10-15% smaller than 10-bit Bloom) with O(1) cache-local queries.
+//
+// Wire layout:
+//   [0]      tag u8 = filter_type_ribbon (2)
+//   [1..5)   num_slots u32
+//   [5..9)   seed u32
+//   [9..)    sol [num_slots]u8
+
+const filter_type_ribbon u8 = 2
+const ribbon_header_bytes i64 = 9
+const ribbon_width i64 = 64
+const ribbon_max_seeds u32 = 16
+
+fn ribbon_hash_key(h u64, seed u32, max_start u64) (i64, u64, u8) {
+	// Derive independent start, odd 64-bit coeff, and 8-bit result from h + seed.
+	x := h ^ (u64(seed) * 0x9e3779b97f4a7c15)
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	x = x ^ (x >> 31)
+
+	y := (x + 0x9e3779b97f4a7c15)
+	y = (y ^ (y >> 30)) * 0xbf58476d1ce4e5b9
+	y = (y ^ (y >> 27)) * 0x94d049bb133111eb
+	y = y ^ (y >> 31)
+
+	start := i64((u64(u32(x)) * (max_start + 1)) >> 32)
+	// Bit 0 is always 1 so the coefficient is strictly non-zero and starts at `start`.
+	coeff := y | 1
+	result := u8(x >> 56)
+	return start, coeff, result
+}
+
+// Builds a Ribbon filter from deduplicated 64-bit user-key hashes.
+// Falls back to nil if all retry seeds hit a rare linear dependency (caller falls back to Bloom).
+fn build_ribbon_from_hashes(hashes []u64) []u8 {
+	n := len(hashes)
+	if n == 0 {
+		return nil
+	}
+	// ~14% slot overhead gives >99.9% first-seed success while staying ~9.1 bits/key
+	// with ~0.39% FP rate. Ensure at least ribbon_width slots.
+	num_slots := (n * 114) / 100 + 8
+	if num_slots < ribbon_width {
+		num_slots = ribbon_width
+	}
+	max_start := u64(num_slots - ribbon_width)
+
+	band_coeff := make([]u64, num_slots)
+	band_result := make([]u8, num_slots)
+
+	for seed := u32(0); seed < ribbon_max_seeds; seed++ {
+		if seed > 0 {
+			for i := 0; i < num_slots; i++ {
+				band_coeff[i] = 0
+				band_result[i] = 0
+			}
+		}
+
+		ok := true
+		for _, h := range hashes {
+			s, c, res := ribbon_hash_key(h, seed, max_start)
+			for c != 0 {
+				tz := i64(math.trailing_zeros(c))
+				s += tz
+				c = c >> u64(tz)
+				if band_coeff[s] == 0 {
+					band_coeff[s] = c
+					band_result[s] = res
+					break
+				}
+				c = c ^ band_coeff[s]
+				res = res ^ band_result[s]
+			}
+			if c == 0 && res != 0 {
+				ok = false
+				break
+			}
+		}
+
+		if !ok {
+			continue
+		}
+
+		// Back-substitution from num_slots - 1 down to 0.
+		out := make([]u8, ribbon_header_bytes + num_slots)
+		out[0] = filter_type_ribbon
+		binary.little_endian().put_u32(out[1:5], u32(num_slots))
+		binary.little_endian().put_u32(out[5:9], seed)
+
+		var state [8]u64
+		for i := num_slots - 1; i >= 0; i-- {
+			c := band_coeff[i]
+			res := band_result[i]
+			var sol_byte u8 = 0
+			for b := 0; b < 8; b++ {
+				st := state[b] << 1
+				// Bit 0 of st is 0; bits 1..63 hold sol[i+1..i+63] for bit b.
+				// Since bit 0 of c is 1 whenever c != 0, parity(st & c) is XOR of future bits.
+				var bit u64 = 0
+				if c != 0 {
+					parity := u64(math.count_ones(st & c)) & 1
+					bit = ((u64(res) >> u64(b)) & 1) ^ parity
+				}
+				state[b] = st | bit
+				if bit != 0 {
+					sol_byte = sol_byte | (u8(1) << u8(b))
+				}
+			}
+			out[ribbon_header_bytes + i] = sol_byte
+		}
+		return out
+	}
+
+	return nil
+}
+
+// Queries an encoded Ribbon filter block. Zero false negatives; ~0.39% false positives.
+fn ribbon_may_contain(filter []u8, user_key []u8) bool {
+	if len(filter) < ribbon_header_bytes || filter[0] != filter_type_ribbon {
+		return true
+	}
+	num_slots := i64(binary.little_endian().u32(filter[1:5]))
+	seed := binary.little_endian().u32(filter[5:9])
+	if num_slots < ribbon_width || len(filter) != ribbon_header_bytes + num_slots {
+		return true
+	}
+
+	h := bloom_hash64(user_key)
+	max_start := u64(num_slots - ribbon_width)
+	start, coeff, expected := ribbon_hash_key(h, seed, max_start)
+
+	sol := filter[ribbon_header_bytes:]
+	var acc u8 = 0
+	for coeff != 0 {
+		tz := i64(math.trailing_zeros(coeff))
+		acc = acc ^ sol[start + tz]
+		coeff = coeff & (coeff - 1)
+	}
+	return acc == expected
+}

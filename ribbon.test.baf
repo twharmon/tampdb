@@ -1,0 +1,252 @@
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"math/rand"
+	"testing"
+)
+
+fn test_ribbon_filter_accuracy_and_size(t *testing.T) void {
+	for _, n := range []i64{1, 15, 500, 8000} {
+		rb := new_filter_builder(10, true)
+		bb := new_filter_builder(10, false)
+		for i := 0; i < n; i++ {
+			k := []u8(fmt.sprintf("ribbon-key-%06d", i))
+			rb.add(k)
+			bb.add(k)
+		}
+		rfilt := rb.finish()
+		bfilt := bb.finish()
+		t.assert(len(rfilt) > ribbon_header_bytes, "ribbon built")
+		t.equal(rfilt[0], filter_type_ribbon, "ribbon tag")
+
+		// Zero false negatives.
+		for i := 0; i < n; i++ {
+			k := []u8(fmt.sprintf("ribbon-key-%06d", i))
+			t.assert(bloom_may_contain(rfilt, k), "no ribbon false negative")
+		}
+
+		if n >= 500 {
+			// Verify FP rate < 0.7% (theoretical ~0.39% for r=8).
+			probes := 5000
+			fp := 0
+			for i := 0; i < probes; i++ {
+				if bloom_may_contain(rfilt, []u8(fmt.sprintf("absent-ribbon-%06d", i))) {
+					fp++
+				}
+			}
+			t.assert(fp < probes * 7 / 1000, fmt.sprintf("ribbon FP too high: %d/%d", fp, probes))
+		}
+		if n >= 8000 {
+			// Ribbon should be smaller than 10-bit blocked Bloom.
+			t.assert(len(rfilt) < len(bfilt), fmt.sprintf("ribbon %d should be < bloom %d", len(rfilt), len(bfilt)))
+		}
+	}
+}
+
+fn test_two_level_partitioned_sst_index(t *testing.T) void {
+	fs := new_mem_fs()
+	t.equal(fs.mkdir_all("/pidx"), nil, "mkdir")
+	cache := new_block_cache(2 * 1024 * 1024)
+	defer cache.close()
+
+	path := "/pidx/000001.sst"
+	wf, err := fs.create(path)
+	t.equal(err, nil, "create sst")
+
+	// Tiny data & index block sizes force a multi-partition 2-level index + Ribbon filter.
+	tw := new_table_writer(wf, TableBuildOptions{
+		block_size: 128,
+		index_block_size: 128,
+		bloom_bits: 10,
+		use_ribbon: true,
+		compression: Compression.zstd,
+	})
+
+	n := 800
+	for i := 0; i < n; i++ {
+		k := []u8(fmt.sprintf("part-key-%05d", i))
+		v := []u8(fmt.sprintf("part-val-%05d-repeated-payload", i))
+		ik := InternalKey{user_key: k, seq: u64(i + 1), kind: KeyKind.put}.encode()
+		t.equal(tw.add(ik, v), nil, "add")
+	}
+	summary, err := tw.finish()
+	t.equal(err, nil, "finish")
+	t.equal(wf.close(), nil, "close writer")
+	t.equal(summary.entry_count, n, "entry count")
+
+	rf, err := fs.open(path)
+	t.equal(err, nil, "open")
+	tr, err := open_table(1, rf, cache)
+	t.equal(err, nil, "open_table")
+	defer tr.close()
+	t.assert(tr.two_level_index, "two-level index activated")
+	t.equal(tr.filter[0], filter_type_ribbon, "ribbon filter persisted")
+
+	// Point gets across all partitions.
+	var scratch []u8 = make([]u8, 0, 64)
+	for i := 0; i < n; i += 7 {
+		k := []u8(fmt.sprintf("part-key-%05d", i))
+		want := []u8(fmt.sprintf("part-val-%05d-repeated-payload", i))
+		st, val, _, gerr := tr.get_opts(k, 10000, true, scratch)
+		t.equal(gerr, nil, "get_opts")
+		t.equal(st, LookupStatus.found, "found")
+		t.assert(bytes.equal(val, want), "val matches")
+		scratch = val
+	}
+	st, _, _, err := tr.get([]u8("part-key-99999"), 10000)
+	t.equal(err, nil, "get missing")
+	t.equal(st, LookupStatus.not_found, "missing not found")
+
+	// Forward & reverse full scan + seeks across partitions.
+	it, err := tr.new_iter()
+	t.equal(err, nil, "new_iter")
+	defer it.close()
+
+	cnt := 0
+	for ok := it.first(); ok; ok = it.next() {
+		ik, dec := decode_internal_key(it.key())
+		t.assert(dec, "dec")
+		t.equal(str(ik.user_key), fmt.sprintf("part-key-%05d", cnt), "fwd key")
+		cnt++
+	}
+	t.equal(it.err(), nil, "fwd err")
+	t.equal(cnt, n, "fwd count")
+
+	rcnt := n - 1
+	for ok := it.last(); ok; ok = it.prev() {
+		ik, dec := decode_internal_key(it.key())
+		t.assert(dec, "dec rev")
+		t.equal(str(ik.user_key), fmt.sprintf("part-key-%05d", rcnt), "rev key")
+		rcnt--
+	}
+	t.equal(it.err(), nil, "rev err")
+	t.equal(rcnt, -1, "rev count")
+
+	// Seek & seek_lt across partition boundaries.
+	t1 := InternalKey{user_key: []u8("part-key-00413"), seq: max_seq_num, kind: KeyKind.max_kind}.encode()
+	t.assert(it.seek(t1), "seek 413")
+	t.equal(str(internal_user_key(it.key())), "part-key-00413", "seek exact")
+	t.assert(it.seek_lt(t1), "seek_lt 413")
+	t.equal(str(internal_user_key(it.key())), "part-key-00412", "seek_lt exact")
+}
+
+fn test_l0_sublevel_invariants(t *testing.T) void {
+	// Disjoint L0 files collapse into 1 sublevel!
+	disjoint := []*FileMeta{
+		&FileMeta{file_num: 1, smallest: []u8("a"), largest: []u8("b")},
+		&FileMeta{file_num: 2, smallest: []u8("e"), largest: []u8("f")},
+		&FileMeta{file_num: 3, smallest: []u8("c"), largest: []u8("d")},
+	}
+	subs := build_l0_sublevels(disjoint)
+	t.equal(len(subs), 1, "disjoint L0 collapses to 1 sublevel")
+	t.equal(str(subs[0][0].smallest), "a", "sorted sublevel 0")
+	t.equal(str(subs[0][1].smallest), "c", "sorted sublevel 1")
+	t.equal(str(subs[0][2].smallest), "e", "sorted sublevel 2")
+
+	// Randomized L0 files: verify strict non-overlap within every sublevel AND
+	// strict newer-above-older ordering for every overlapping pair!
+	rng := rand.seeded(0x1050b1e)
+	for range 30 {
+		n := 2 + rng.int_n(15)
+		l0 := make([]*FileMeta, n)
+		for i := 0; i < n; i++ {
+			a := rng.int_n(40)
+			b := a + rng.int_n(15)
+			l0[i] = &FileMeta{
+				file_num: u64(i + 1),
+				smallest: []u8(fmt.sprintf("k-%02d", a)),
+				largest: []u8(fmt.sprintf("k-%02d", b)),
+				largest_exclusive: b > a && rng.int_n(3) == 0,
+			}
+		}
+		rsubs := build_l0_sublevels(l0)
+		file_sub := make(map[u64]i64)
+		for s, sub := range rsubs {
+			for i := 0; i < len(sub); i++ {
+				file_sub[sub[i].file_num] = s
+				if i + 1 < len(sub) {
+					t.assert(file_before(sub[i], sub[i + 1]), "sublevel strictly non-overlapping")
+				}
+			}
+		}
+		for i := 0; i < len(l0); i++ {
+			for j := i + 1; j < len(l0); j++ {
+				if files_overlap(l0[i], l0[j]) {
+					t.assert(
+						file_sub[l0[j].file_num] > file_sub[l0[i].file_num],
+						"newer overlapping L0 file must sit in strictly higher sublevel",
+					)
+				}
+			}
+		}
+	}
+}
+
+fn test_get_into_has_and_hybrid_ribbon_db(t *testing.T) void {
+	fs := new_mem_fs()
+	opts := Options{
+		fs: fs,
+		memtable_size: 2048,
+		block_size: 256,
+		index_block_size: 256,
+		blob_threshold: 256,
+		target_file_size: 4096,
+		base_level_bytes: 4096,
+		filter_policy: FilterPolicy.hybrid,
+		compression: Compression.zstd,
+	}
+	db, err := open("/p3db", opts)
+	t.equal(err, nil, "open")
+	defer db.close()
+
+	for i := 0; i < 150; i++ {
+		k := []u8(fmt.sprintf("k-%04d", i))
+		var v []u8
+		if i % 6 == 0 {
+			v = make_blob_payload(fmt.sprintf("blob-%04d:", i), 400)
+		} else {
+			v = []u8(fmt.sprintf("inline-%04d", i))
+		}
+		t.equal(db.set(k, v), nil, "set")
+	}
+	t.equal(db.delete([]u8("k-0005")), nil, "delete 5")
+	t.equal(db.delete_range([]u8("k-0020"), []u8("k-0030")), nil, "rangedel")
+	t.equal(db.compact_range(nil, nil), nil, "compact to L2+ with hybrid Ribbon")
+
+	buf := make([]u8, 0, 512)
+	for i := 0; i < 150; i++ {
+		k := []u8(fmt.sprintf("k-%04d", i))
+		exists, herr := db.has(k)
+		t.equal(herr, nil, "has")
+		if i == 5 || (i >= 20 && i < 30) {
+			t.assert(!exists, "deleted key has == false")
+			_, gerr := db.get_into(k, buf)
+			t.assert(errors.is(gerr, err_not_found()), "get_into missing")
+		} else {
+			t.assert(exists, "live key has == true")
+			got, gerr := db.get_into(k, buf)
+			t.equal(gerr, nil, "get_into live")
+			buf = got
+			if i % 6 == 0 {
+				t.assert(bytes.equal(got, make_blob_payload(fmt.sprintf("blob-%04d:", i), 400)), "blob matches")
+			} else {
+				t.assert(bytes.equal(got, []u8(fmt.sprintf("inline-%04d", i))), "inline matches")
+			}
+		}
+	}
+
+	// Verify tx.has and tx.get_into as well.
+	err = db.update((tx *Tx) error => {
+		ok := try tx.has([]u8("k-0000"))
+		t.assert(ok, "tx.has existing blob key")
+		try tx.delete([]u8("k-0000"))
+		ok2 := try tx.has([]u8("k-0000"))
+		t.assert(!ok2, "tx.has deleted key")
+		try tx.set([]u8("k-new"), []u8("fresh"))
+		v := try tx.get_into([]u8("k-new"), make([]u8, 0, 16))
+		t.assert(bytes.equal(v, []u8("fresh")), "tx.get_into ryow")
+		return nil
+	})
+	t.equal(err, nil, "tx update")
+}

@@ -2,9 +2,20 @@ import (
 	"encoding/binary"
 )
 
+// Filter algorithm policy for newly written SST files.
+pub type FilterPolicy enum u8 {
+	// Blocked Bloom on L0/L1 for fast flushes; 64-bit Ribbon on L2+ for lower memory & FP rate.
+	hybrid = 0
+	// 64-byte cache-line blocked Bloom filter on all levels.
+	blocked_bloom = 1
+	// 64-bit Ribbon filter (8-bit fingerprint) on all levels.
+	ribbon = 2
+	// Disable filters.
+	none = 3
+}
+
 const filter_type_none u8 = 0
 const filter_type_blocked_bloom u8 = 1
-const filter_type_ribbon_reserved u8 = 2
 
 const bloom_block_bytes i64 = 64 // 512 bits = 1 CPU cache line
 const bloom_header_bytes i64 = 6 // tag(1) + num_blocks(4) + num_probes(1)
@@ -40,10 +51,14 @@ fn bloom_hash64(data []u8) u64 {
 	return h ^ (h >> 31)
 }
 
-// Accumulates user-key hashes and builds a 64-byte cache-line blocked Bloom filter.
+// Accumulates deduplicated user-key hashes and builds either a blocked Bloom
+// filter or a 64-bit Ribbon filter (with automatic Bloom fallback).
 type BloomBuilder struct {
 	bits_per_key i64
+	use_ribbon   bool
 	hashes       []u64
+	has_last     bool
+	last_hash    u64
 }
 
 fn new_bloom_builder(bits_per_key i64) *BloomBuilder {
@@ -53,15 +68,41 @@ fn new_bloom_builder(bits_per_key i64) *BloomBuilder {
 	}
 }
 
+fn new_filter_builder(bits_per_key i64, use_ribbon bool) *BloomBuilder {
+	return &BloomBuilder{
+		bits_per_key: bits_per_key,
+		use_ribbon: use_ribbon,
+		hashes: make([]u64, 0, 256),
+	}
+}
+
 fn (b *BloomBuilder) add(user_key []u8) void {
-	if b.bits_per_key <= 0 {
+	if b.bits_per_key <= 0 && !b.use_ribbon {
 		return
 	}
-	b.hashes = append(b.hashes, bloom_hash64(user_key))
+	h := bloom_hash64(user_key)
+	if b.has_last && b.last_hash == h {
+		return
+	}
+	b.has_last = true
+	b.last_hash = h
+	b.hashes = append(b.hashes, h)
 }
 
 fn (b *BloomBuilder) finish() []u8 {
-	if b.bits_per_key <= 0 || len(b.hashes) == 0 {
+	if len(b.hashes) == 0 {
+		return nil
+	}
+	if b.use_ribbon {
+		if rf := build_ribbon_from_hashes(b.hashes); rf != nil {
+			return rf
+		}
+		// Rare all-seeds collision fallback to blocked Bloom.
+		if b.bits_per_key <= 0 {
+			b.bits_per_key = 10
+		}
+	}
+	if b.bits_per_key <= 0 {
 		return nil
 	}
 	n := len(b.hashes)
@@ -100,11 +141,14 @@ fn (b *BloomBuilder) finish() []u8 {
 	return out
 }
 
-// Checks whether user_key may be present in an encoded filter block.
-// Returns true if filter is empty or key matches all probes.
+// Checks whether user_key may be present in an encoded filter block (Bloom or Ribbon).
+// Returns true if filter is empty or key matches.
 fn bloom_may_contain(filter []u8, user_key []u8) bool {
 	if len(filter) == 0 {
 		return true
+	}
+	if filter[0] == filter_type_ribbon {
+		return ribbon_may_contain(filter, user_key)
 	}
 	if len(filter) < bloom_header_bytes {
 		return true

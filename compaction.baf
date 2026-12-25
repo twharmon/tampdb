@@ -382,7 +382,9 @@ fn execute_compaction(
 	}
 	tbl_opts := TableBuildOptions{
 		block_size: opts.block_size,
-		bloom_bits: opts.bloom_bits,
+		index_block_size: opts.index_block_size,
+		bloom_bits: filter_bits_for_level(opts),
+		use_ribbon: use_ribbon_for_level(opts, c.out_level),
 		compression: comp,
 	}
 

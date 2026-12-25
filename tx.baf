@@ -134,6 +134,42 @@ pub fn (tx *Tx) get(key []u8) ([]u8, error) {
 	return tx.db.get_at(key, tx.read_seq)
 }
 
+// Reads key into dst[:0], observing uncommitted writes in this tx.
+pub fn (tx *Tx) get_into(key []u8, dst []u8) ([]u8, error) {
+	if tx.done {
+		return nil, err_closed()
+	}
+	tx.read_keys[str(key)] = true
+	if tx.local_mem.count() > 0 {
+		st, val, _ := tx.local_mem.get_opts(key, tx.local_seq, true, dst)
+		if st == LookupStatus.found {
+			return val, nil
+		}
+		if st == LookupStatus.deleted {
+			return nil, err_not_found()
+		}
+	}
+	return tx.db.get_into_at(key, tx.read_seq, dst)
+}
+
+// Reports whether key exists in this transaction without copying its value.
+pub fn (tx *Tx) has(key []u8) (bool, error) {
+	if tx.done {
+		return false, err_closed()
+	}
+	tx.read_keys[str(key)] = true
+	if tx.local_mem.count() > 0 {
+		st, _, _ := tx.local_mem.get_opts(key, tx.local_seq, false, nil)
+		if st == LookupStatus.found {
+			return true, nil
+		}
+		if st == LookupStatus.deleted {
+			return false, nil
+		}
+	}
+	return tx.db.has_at(key, tx.read_seq)
+}
+
 // Buffers a key/value put in this transaction.
 pub fn (tx *Tx) set(key []u8, val []u8) error {
 	if tx.done {

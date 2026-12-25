@@ -9,11 +9,14 @@ import (
 const sst_magic u64 = 0x74616d7064623031 // "tampdb01"
 const sst_format_version u32 = 1
 const sst_footer_size i64 = 64
+const sst_flag_two_level_index u32 = 1
 
 type TableBuildOptions struct {
-	block_size  i64
-	bloom_bits  i64
-	compression Compression
+	block_size       i64
+	index_block_size i64 // partition index into 2 levels when exceeding this; defaults to block_size
+	bloom_bits       i64
+	use_ribbon       bool
+	compression      Compression
 }
 
 // Metadata produced when finishing an SST file.
@@ -29,14 +32,17 @@ type TableSummary struct {
 
 // Sequentially writes an immutable SST file.
 type TableWriter struct {
-	file        WritableFile
-	opts        TableBuildOptions
-	offset      u64
-	data_block  *BlockBuilder
-	index_block *BlockBuilder
-	bloom       *BloomBuilder
-	rangedels   []RangeTombstone
-	blob_set    map[u64]bool
+	file            WritableFile
+	opts            TableBuildOptions
+	offset          u64
+	data_block      *BlockBuilder
+	index_block     *BlockBuilder
+	top_index_block *BlockBuilder
+	index_parts     i64
+	last_index_sep  []u8
+	bloom           *BloomBuilder
+	rangedels       []RangeTombstone
+	blob_set        map[u64]bool
 
 	pending_index  bool
 	pending_handle BlockHandle
@@ -52,22 +58,38 @@ fn new_table_writer(file WritableFile, opts TableBuildOptions) *TableWriter {
 	if opts.block_size <= 0 {
 		opts.block_size = 4096
 	}
+	if opts.index_block_size <= 0 {
+		opts.index_block_size = opts.block_size
+	}
 	return &TableWriter{
 		file: file,
 		opts: opts,
 		offset: 0,
 		data_block: new_block_builder(block_restart_interval),
-		index_block: new_block_builder(1), // no prefix truncation across restart=1 or 16
-		bloom: new_bloom_builder(opts.bloom_bits),
+		index_block: new_block_builder(1),
+		top_index_block: new_block_builder(1),
+		bloom: new_filter_builder(opts.bloom_bits, opts.use_ribbon),
 		blob_set: make(map[u64]bool),
 	}
+}
+
+fn (w *TableWriter) add_index_entry(sep []u8, handle BlockHandle) error {
+	if !w.index_block.empty() && w.index_block.current_size() >= w.opts.index_block_size {
+		ph := try w.write_block(w.index_block.finish(), Compression.none)
+		w.top_index_block.add(w.last_index_sep, ph.append_to(nil))
+		w.index_block.reset()
+		w.index_parts++
+	}
+	w.index_block.add(sep, handle.append_to(nil))
+	w.last_index_sep = append(w.last_index_sep[:0], ...sep)
+	return nil
 }
 
 // Adds a point entry (encoded internal key, value) in strict internal-key order.
 fn (w *TableWriter) add(ikey []u8, val []u8) error {
 	if w.pending_index {
 		sep := short_internal_separator(w.last_ikey, ikey)
-		w.index_block.add(sep, w.pending_handle.append_to(nil))
+		try w.add_index_entry(sep, w.pending_handle)
 		w.pending_index = false
 	}
 
@@ -132,7 +154,7 @@ fn (w *TableWriter) finish() (TableSummary, error) {
 	try w.flush_data_block()
 	if w.pending_index {
 		succ := short_internal_successor(w.last_ikey)
-		w.index_block.add(succ, w.pending_handle.append_to(nil))
+		try w.add_index_entry(succ, w.pending_handle)
 		w.pending_index = false
 	}
 
@@ -177,8 +199,19 @@ fn (w *TableWriter) finish() (TableSummary, error) {
 		meta_block.add([]u8("rangedel"), rh.append_to(nil))
 	}
 
-	// Index block (uncompressed for fast lookup).
-	index_handle := try w.write_block(w.index_block.finish(), Compression.none)
+	// Index block: single-level if it fits in one partition, two-level otherwise.
+	var index_handle BlockHandle
+	var footer_flags u32 = 0
+	if w.index_parts > 0 {
+		if !w.index_block.empty() {
+			ph := try w.write_block(w.index_block.finish(), Compression.none)
+			w.top_index_block.add(w.last_index_sep, ph.append_to(nil))
+		}
+		index_handle = try w.write_block(w.top_index_block.finish(), Compression.none)
+		footer_flags = sst_flag_two_level_index
+	} else {
+		index_handle = try w.write_block(w.index_block.finish(), Compression.none)
+	}
 
 	// Metaindex block.
 	metaindex_handle := try w.write_block(meta_block.finish(), Compression.none)
@@ -188,7 +221,7 @@ fn (w *TableWriter) finish() (TableSummary, error) {
 	le := binary.little_endian()
 	le.put_u64(footer[0:8], sst_magic)
 	le.put_u32(footer[8:12], sst_format_version)
-	le.put_u32(footer[12:16], 0)
+	le.put_u32(footer[12:16], footer_flags)
 	le.put_u64(footer[16:24], metaindex_handle.offset)
 	le.put_u64(footer[24:32], metaindex_handle.size)
 	le.put_u64(footer[32:40], index_handle.offset)
@@ -218,13 +251,14 @@ fn (w *TableWriter) finish() (TableSummary, error) {
 
 // Random-access reader for an immutable SST file.
 type TableReader struct {
-	file_num    u64
-	file        ReadableFile
-	file_size   i64
-	cache       *BlockCache
-	index_bytes []u8
-	filter      []u8
-	rangedels   []RangeTombstone
+	file_num        u64
+	file            ReadableFile
+	file_size       i64
+	cache           *BlockCache
+	two_level_index bool
+	index_bytes     []u8
+	filter          []u8
+	rangedels       []RangeTombstone
 }
 
 fn open_table(file_num u64, file ReadableFile, cache *BlockCache) (*TableReader, error) {
@@ -251,6 +285,7 @@ fn open_table(file_num u64, file ReadableFile, cache *BlockCache) (*TableReader,
 		return nil, err_corrupt()
 	}
 
+	footer_flags := le.u32(footer[12:16])
 	meta_handle := BlockHandle{offset: le.u64(footer[16:24]), size: le.u64(footer[24:32])}
 	index_handle := BlockHandle{offset: le.u64(footer[32:40]), size: le.u64(footer[40:48])}
 
@@ -259,6 +294,7 @@ fn open_table(file_num u64, file ReadableFile, cache *BlockCache) (*TableReader,
 		file: file,
 		file_size: sz,
 		cache: cache,
+		two_level_index: (footer_flags & sst_flag_two_level_index) != 0,
 	}
 
 	tr.index_bytes = try tr.read_raw_block(index_handle)
@@ -336,12 +372,47 @@ fn (tr *TableReader) open_data_block(h BlockHandle) (*BlockIter, error) {
 	return it, nil
 }
 
-// Point lookup for user_key at read_seq, checking both Bloom filter, data block,
-// and fragmented range tombstones.
-fn (tr *TableReader) get(user_key []u8, read_seq u64) (LookupStatus, []u8, u64, error) {
+fn (tr *TableReader) lookup_data_handle(user_key []u8, trailer u64) (BlockHandle, bool, error) {
+	var top_it BlockIter
+	try init_block_iter(&top_it, tr.index_bytes, nil, true, nil)
+	if !top_it.seek_parts(user_key, trailer) {
+		ierr := top_it.err()
+		_ = top_it.close()
+		return BlockHandle{}, false, ierr
+	}
+	h, _, dec := decode_block_handle(top_it.value())
+	_ = top_it.close()
+	if !dec {
+		return BlockHandle{}, false, err_corrupt()
+	}
+	if !tr.two_level_index {
+		return h, true, nil
+	}
+
+	// Second-level index partition block flows through the off-heap BlockCache.
+	var part_it BlockIter
+	try tr.open_data_block_into(&part_it, h, nil)
+	if !part_it.seek_parts(user_key, trailer) {
+		perr := part_it.err()
+		_ = part_it.close()
+		return BlockHandle{}, false, perr
+	}
+	dh, _, dec2 := decode_block_handle(part_it.value())
+	_ = part_it.close()
+	if !dec2 {
+		return BlockHandle{}, false, err_corrupt()
+	}
+	return dh, true, nil
+}
+
+// Point lookup for user_key at read_seq, checking Bloom/Ribbon filter, index
+// (1- or 2-level), data block, and fragmented range tombstones.
+// If copy_val is false, returns nil value bytes (used by has()).
+// If dst != nil and copy_val is true, appends value into dst[:0].
+fn (tr *TableReader) get_opts(user_key []u8, read_seq u64, copy_val bool, dst []u8) (LookupStatus, []u8, u64, error) {
 	rd_seq := fragmented_max_seq(tr.rangedels, user_key, read_seq)
 
-	// Bloom filter covers point keys only; never skip rangedel check above!
+	// Filter covers point keys only; never skip rangedel check above!
 	if !bloom_may_contain(tr.filter, user_key) {
 		if rd_seq > 0 {
 			return LookupStatus.deleted, nil, rd_seq, nil
@@ -350,25 +421,15 @@ fn (tr *TableReader) get(user_key []u8, read_seq u64) (LookupStatus, []u8, u64, 
 	}
 
 	trailer := make_trailer(read_seq, KeyKind.max_kind)
-
-	var idx_it BlockIter
-	try init_block_iter(&idx_it, tr.index_bytes, nil, true, nil)
-	if !idx_it.seek_parts(user_key, trailer) {
-		ierr := idx_it.err()
-		_ = idx_it.close()
-		if ierr != nil {
-			return LookupStatus.not_found, nil, 0, ierr
-		}
+	h, found_blk, err := tr.lookup_data_handle(user_key, trailer)
+	if err != nil {
+		return LookupStatus.not_found, nil, 0, err
+	}
+	if !found_blk {
 		if rd_seq > 0 {
 			return LookupStatus.deleted, nil, rd_seq, nil
 		}
 		return LookupStatus.not_found, nil, 0, nil
-	}
-
-	h, _, dec := decode_block_handle(idx_it.value())
-	_ = idx_it.close()
-	if !dec {
-		return LookupStatus.not_found, nil, 0, err_corrupt()
 	}
 
 	var data_it BlockIter
@@ -384,7 +445,14 @@ fn (tr *TableReader) get(user_key []u8, read_seq u64) (LookupStatus, []u8, u64, 
 				_ = data_it.close()
 				return LookupStatus.deleted, nil, ik.seq, nil
 			}
-			val := clone_bytes(data_it.value())
+			var val []u8
+			if copy_val {
+				if dst != nil {
+					val = append(dst[:0], ...data_it.value())
+				} else {
+					val = clone_bytes(data_it.value())
+				}
+			}
 			_ = data_it.close()
 			if ik.kind == KeyKind.put_blob {
 				return LookupStatus.found_blob, val, ik.seq, nil
@@ -403,6 +471,10 @@ fn (tr *TableReader) get(user_key []u8, read_seq u64) (LookupStatus, []u8, u64, 
 	return LookupStatus.not_found, nil, 0, nil
 }
 
+fn (tr *TableReader) get(user_key []u8, read_seq u64) (LookupStatus, []u8, u64, error) {
+	return tr.get_opts(user_key, read_seq, true, nil)
+}
+
 fn (tr *TableReader) close() error {
 	if tr.file != nil {
 		f := tr.file
@@ -412,17 +484,27 @@ fn (tr *TableReader) close() error {
 	return nil
 }
 
-// Pull iterator over all point entries in an SST.
+// Pull iterator over all point entries in an SST (supports both 1-level and 2-level indexes).
 type TableIter struct {
-	table    *TableReader
-	index_it *BlockIter
-	data_it  *BlockIter
-	cur_off  u64
-	has_cur  bool
-	iter_err error
+	table        *TableReader
+	top_index_it *BlockIter // non-nil only when table.two_level_index == true
+	index_it     *BlockIter
+	part_off     u64
+	has_part     bool
+	data_it      *BlockIter
+	cur_off      u64
+	has_cur      bool
+	iter_err     error
 }
 
 fn (tr *TableReader) new_iter() (*TableIter, error) {
+	if tr.two_level_index {
+		top := try new_block_iter(tr.index_bytes, nil, true)
+		return &TableIter{
+			table: tr,
+			top_index_it: top,
+		}, nil
+	}
 	idx := try new_block_iter(tr.index_bytes, nil, true)
 	return &TableIter{
 		table: tr,
@@ -438,8 +520,193 @@ fn (it *TableIter) close_data() void {
 	it.has_cur = false
 }
 
+fn (it *TableIter) close_index_part() void {
+	if it.top_index_it != nil && it.index_it != nil {
+		_ = it.index_it.close()
+		it.index_it = nil
+	}
+	it.has_part = false
+}
+
+fn (it *TableIter) load_index_partition() bool {
+	if it.top_index_it == nil {
+		return it.index_it != nil
+	}
+	if !it.top_index_it.valid() {
+		it.close_index_part()
+		return false
+	}
+	h, _, dec := decode_block_handle(it.top_index_it.value())
+	if !dec {
+		it.iter_err = err_corrupt()
+		it.close_index_part()
+		return false
+	}
+	if it.has_part && it.part_off == h.offset && it.index_it != nil {
+		return true
+	}
+	it.close_index_part()
+	bi, err := it.table.open_data_block(h)
+	if err != nil {
+		it.iter_err = err
+		return false
+	}
+	it.index_it = bi
+	it.part_off = h.offset
+	it.has_part = true
+	return true
+}
+
+fn (it *TableIter) index_first() bool {
+	if it.top_index_it == nil {
+		return it.index_it.first()
+	}
+	if !it.top_index_it.first() {
+		it.iter_err = it.top_index_it.err()
+		it.close_index_part()
+		return false
+	}
+	for {
+		if !it.load_index_partition() {
+			return false
+		}
+		if it.index_it.first() {
+			return true
+		}
+		if err := it.index_it.err(); err != nil {
+			it.iter_err = err
+			return false
+		}
+		if !it.top_index_it.next() {
+			it.iter_err = it.top_index_it.err()
+			it.close_index_part()
+			return false
+		}
+	}
+}
+
+fn (it *TableIter) index_last() bool {
+	if it.top_index_it == nil {
+		return it.index_it.last()
+	}
+	if !it.top_index_it.last() {
+		it.iter_err = it.top_index_it.err()
+		it.close_index_part()
+		return false
+	}
+	for {
+		if !it.load_index_partition() {
+			return false
+		}
+		if it.index_it.last() {
+			return true
+		}
+		if err := it.index_it.err(); err != nil {
+			it.iter_err = err
+			return false
+		}
+		if !it.top_index_it.prev() {
+			it.iter_err = it.top_index_it.err()
+			it.close_index_part()
+			return false
+		}
+	}
+}
+
+fn (it *TableIter) index_seek(target []u8) bool {
+	if it.top_index_it == nil {
+		return it.index_it.seek(target)
+	}
+	if !it.top_index_it.seek(target) {
+		it.iter_err = it.top_index_it.err()
+		it.close_index_part()
+		return false
+	}
+	if !it.load_index_partition() {
+		return false
+	}
+	if it.index_it.seek(target) {
+		return true
+	}
+	if err := it.index_it.err(); err != nil {
+		it.iter_err = err
+		return false
+	}
+	for it.top_index_it.next() {
+		if !it.load_index_partition() {
+			return false
+		}
+		if it.index_it.first() {
+			return true
+		}
+		if err := it.index_it.err(); err != nil {
+			it.iter_err = err
+			return false
+		}
+	}
+	it.iter_err = it.top_index_it.err()
+	it.close_index_part()
+	return false
+}
+
+fn (it *TableIter) index_next() bool {
+	if it.index_it != nil && it.index_it.next() {
+		return true
+	}
+	if it.index_it != nil && it.index_it.err() != nil {
+		it.iter_err = it.index_it.err()
+		return false
+	}
+	if it.top_index_it == nil {
+		return false
+	}
+	for it.top_index_it.next() {
+		if !it.load_index_partition() {
+			return false
+		}
+		if it.index_it.first() {
+			return true
+		}
+		if err := it.index_it.err(); err != nil {
+			it.iter_err = err
+			return false
+		}
+	}
+	it.iter_err = it.top_index_it.err()
+	it.close_index_part()
+	return false
+}
+
+fn (it *TableIter) index_prev() bool {
+	if it.index_it != nil && it.index_it.prev() {
+		return true
+	}
+	if it.index_it != nil && it.index_it.err() != nil {
+		it.iter_err = it.index_it.err()
+		return false
+	}
+	if it.top_index_it == nil {
+		return false
+	}
+	for it.top_index_it.prev() {
+		if !it.load_index_partition() {
+			return false
+		}
+		if it.index_it.last() {
+			return true
+		}
+		if err := it.index_it.err(); err != nil {
+			it.iter_err = err
+			return false
+		}
+	}
+	it.iter_err = it.top_index_it.err()
+	it.close_index_part()
+	return false
+}
+
 fn (it *TableIter) load_data_block() bool {
-	if !it.index_it.valid() {
+	if it.index_it == nil || !it.index_it.valid() {
 		it.close_data()
 		return false
 	}
@@ -468,8 +735,7 @@ fn (it *TableIter) first() bool {
 	if it.iter_err != nil {
 		return false
 	}
-	if !it.index_it.first() {
-		it.iter_err = it.index_it.err()
+	if !it.index_first() {
 		it.close_data()
 		return false
 	}
@@ -483,8 +749,7 @@ fn (it *TableIter) last() bool {
 	if it.iter_err != nil {
 		return false
 	}
-	if !it.index_it.last() {
-		it.iter_err = it.index_it.err()
+	if !it.index_last() {
 		it.close_data()
 		return false
 	}
@@ -498,8 +763,7 @@ fn (it *TableIter) seek(target_ikey []u8) bool {
 	if it.iter_err != nil {
 		return false
 	}
-	if !it.index_it.seek(target_ikey) {
-		it.iter_err = it.index_it.err()
+	if !it.index_seek(target_ikey) {
 		it.close_data()
 		return false
 	}
@@ -543,8 +807,7 @@ fn (it *TableIter) skip_empty_forward(ok bool) bool {
 			it.close_data()
 			return false
 		}
-		if !it.index_it.next() {
-			it.iter_err = it.index_it.err()
+		if !it.index_next() {
 			it.close_data()
 			return false
 		}
@@ -563,8 +826,7 @@ fn (it *TableIter) skip_empty_backward(ok bool) bool {
 			it.close_data()
 			return false
 		}
-		if !it.index_it.prev() {
-			it.iter_err = it.index_it.err()
+		if !it.index_prev() {
 			it.close_data()
 			return false
 		}
@@ -592,6 +854,9 @@ fn (it *TableIter) err() error {
 	if it.iter_err != nil {
 		return it.iter_err
 	}
+	if it.top_index_it != nil && it.top_index_it.err() != nil {
+		return it.top_index_it.err()
+	}
 	if it.index_it != nil && it.index_it.err() != nil {
 		return it.index_it.err()
 	}
@@ -606,6 +871,10 @@ fn (it *TableIter) close() error {
 	if it.index_it != nil {
 		_ = it.index_it.close()
 		it.index_it = nil
+	}
+	if it.top_index_it != nil {
+		_ = it.top_index_it.close()
+		it.top_index_it = nil
 	}
 	return it.iter_err
 }
