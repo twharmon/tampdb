@@ -1,0 +1,641 @@
+import (
+	"atomic"
+	"bytes"
+	"errors"
+	"fmt"
+	"math/rand"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// Fault-injecting and handle-tracking FS wrapper around MemFS for deterministic
+// power-loss, I/O error, and FD/lock leak testing.
+type FaultFS struct {
+	base        *MemFS
+	open_reads  atomic.I64
+	open_writes atomic.I64
+	open_locks  atomic.I64
+
+	mu             sync.Mutex
+	fail_countdown i64 // > 0: decrement on mutating ops, fail when reaching 0
+	fail_err       error
+	injected_count i64
+
+	record_crashes bool
+	crashes        []*MemFS
+	max_crashes    i64
+}
+
+fn new_fault_fs(base *MemFS) *FaultFS {
+	return &FaultFS{
+		base: base,
+		fail_err: errors.new("faultfs: injected EIO"),
+		max_crashes: 64,
+	}
+}
+
+fn (f *FaultFS) arm_fail_after(n i64) void {
+	f.mu.lock()
+	f.fail_countdown = n
+	f.injected_count = 0
+	f.mu.unlock()
+}
+
+fn (f *FaultFS) disarm() void {
+	f.mu.lock()
+	f.fail_countdown = 0
+	f.mu.unlock()
+}
+
+fn (f *FaultFS) check_inject() error {
+	f.mu.lock()
+	defer f.mu.unlock()
+	if f.fail_countdown > 0 {
+		f.fail_countdown--
+		if f.fail_countdown == 0 {
+			f.injected_count++
+			return f.fail_err
+		}
+	}
+	return nil
+}
+
+fn (f *FaultFS) maybe_record_crash(torn_path str) void {
+	f.mu.lock()
+	rec := f.record_crashes && len(f.crashes) < f.max_crashes
+	f.mu.unlock()
+	if !rec {
+		return
+	}
+	snap := f.base.crash_snapshot()
+	var torn *MemFS
+	if torn_path != "" {
+		torn = f.base.crash_snapshot_with_torn_tail(torn_path, 7)
+	}
+	f.mu.lock()
+	if len(f.crashes) < f.max_crashes {
+		f.crashes = append(f.crashes, snap)
+	}
+	if torn != nil && len(f.crashes) < f.max_crashes {
+		f.crashes = append(f.crashes, torn)
+	}
+	f.mu.unlock()
+}
+
+type FaultReadableFile struct {
+	ffs    *FaultFS
+	inner  ReadableFile
+	closed bool
+}
+
+fn (rf *FaultReadableFile) read_at(buf []u8, offset i64) (i64, error) {
+	return rf.inner.read_at(buf, offset)
+}
+
+fn (rf *FaultReadableFile) size() (i64, error) {
+	return rf.inner.size()
+}
+
+fn (rf *FaultReadableFile) close() error {
+	if !rf.closed {
+		rf.closed = true
+		_ = rf.ffs.open_reads.add(-1)
+	}
+	return rf.inner.close()
+}
+
+type FaultWritableFile struct {
+	ffs    *FaultFS
+	path   str
+	inner  WritableFile
+	closed bool
+}
+
+fn (wf *FaultWritableFile) write(data []u8) error {
+	try wf.ffs.check_inject()
+	err := wf.inner.write(data)
+	if err == nil {
+		wf.ffs.maybe_record_crash(wf.path)
+	}
+	return err
+}
+
+fn (wf *FaultWritableFile) sync() error {
+	try wf.ffs.check_inject()
+	err := wf.inner.sync()
+	if err == nil {
+		wf.ffs.maybe_record_crash("")
+	}
+	return err
+}
+
+fn (wf *FaultWritableFile) close() error {
+	if !wf.closed {
+		wf.closed = true
+		_ = wf.ffs.open_writes.add(-1)
+	}
+	return wf.inner.close()
+}
+
+type FaultFileLock struct {
+	ffs      *FaultFS
+	inner    FileLock
+	unlocked bool
+}
+
+fn (l *FaultFileLock) unlock() error {
+	if !l.unlocked {
+		l.unlocked = true
+		_ = l.ffs.open_locks.add(-1)
+	}
+	return l.inner.unlock()
+}
+
+fn (f *FaultFS) open(path str) (ReadableFile, error) {
+	rf := try f.base.open(path)
+	_ = f.open_reads.add(1)
+	return &FaultReadableFile{ffs: f, inner: rf}, nil
+}
+
+fn (f *FaultFS) create(path str) (WritableFile, error) {
+	try f.check_inject()
+	wf := try f.base.create(path)
+	_ = f.open_writes.add(1)
+	return &FaultWritableFile{ffs: f, path: path, inner: wf}, nil
+}
+
+fn (f *FaultFS) open_append(path str) (WritableFile, error) {
+	try f.check_inject()
+	wf := try f.base.open_append(path)
+	_ = f.open_writes.add(1)
+	return &FaultWritableFile{ffs: f, path: path, inner: wf}, nil
+}
+
+fn (f *FaultFS) remove(path str) error {
+	return f.base.remove(path)
+}
+
+fn (f *FaultFS) rename(oldpath str, newpath str) error {
+	try f.check_inject()
+	err := f.base.rename(oldpath, newpath)
+	if err == nil {
+		f.maybe_record_crash("")
+	}
+	return err
+}
+
+fn (f *FaultFS) link(oldpath str, newpath str) error {
+	try f.check_inject()
+	return f.base.link(oldpath, newpath)
+}
+
+fn (f *FaultFS) mkdir_all(path str) error {
+	return f.base.mkdir_all(path)
+}
+
+fn (f *FaultFS) list(dir str) ([]str, error) {
+	return f.base.list(dir)
+}
+
+fn (f *FaultFS) stat_size(path str) (i64, error) {
+	return f.base.stat_size(path)
+}
+
+fn (f *FaultFS) exists(path str) bool {
+	return f.base.exists(path)
+}
+
+fn (f *FaultFS) sync_dir(dir str) error {
+	try f.check_inject()
+	err := f.base.sync_dir(dir)
+	if err == nil {
+		f.maybe_record_crash("")
+	}
+	return err
+}
+
+fn (f *FaultFS) lock(path str) (FileLock, error) {
+	l := try f.base.lock(path)
+	_ = f.open_locks.add(1)
+	return &FaultFileLock{ffs: f, inner: l}, nil
+}
+
+type CrashPoint struct {
+	fs          *MemFS
+	synced_upto i64
+}
+
+fn test_power_loss_crash_matrix_every_sync_point(t *testing.T) void {
+	mmaps_before := global_live_mmaps.load()
+
+	base := new_mem_fs()
+	ffs := new_fault_fs(base)
+	ffs.max_crashes = 80
+
+	opts := Options{
+		fs: ffs,
+		memtable_size: 4096,
+		block_size: 512,
+		index_block_size: 512,
+		blob_threshold: 256,
+		blob_gc_ratio: 0.4,
+		target_file_size: 4096,
+		base_level_bytes: 8192,
+		compression: Compression.zstd,
+		sync_writes: true,
+	}
+
+	db, err := open("/crash_matrix", opts)
+	t.equal(err, nil, "open")
+
+	// Start recording crash snapshots at every write/rename/sync barrier.
+	ffs.mu.lock()
+	ffs.record_crashes = true
+	ffs.mu.unlock()
+
+	// Write atomic paired batches (small + large blob values), flushes, overwrites,
+	// range deletes, and compactions. Track the last synced batch id at each crash snapshot.
+	var points []CrashPoint
+
+	for b_idx := 1; b_idx <= 16; b_idx++ {
+		b := new_batch()
+		ka := []u8(fmt.sprintf("pair-%03d-a", b_idx))
+		kb := []u8(fmt.sprintf("pair-%03d-b", b_idx))
+		va := []u8(fmt.sprintf("small-v-%03d", b_idx))
+		vb := make_blob_payload(fmt.sprintf("blob-v-%03d:", b_idx), 400)
+		b.set(ka, va)
+		b.set(kb, vb)
+		t.equal(db.apply(b, true), nil, "apply synced pair batch")
+
+		// Snapshot immediately after each synced commit as well as mid-op snapshots.
+		ffs.mu.lock()
+		for _, snap := range ffs.crashes {
+			points = append(points, CrashPoint{fs: snap, synced_upto: b_idx - 1})
+		}
+		ffs.crashes = nil
+		ffs.mu.unlock()
+		points = append(points, CrashPoint{fs: base.crash_snapshot(), synced_upto: b_idx})
+
+		if b_idx % 4 == 0 {
+			t.equal(db.flush(), nil, "flush")
+		}
+	}
+
+	// Trigger compaction + range delete + overwrite while still recording crashes.
+	t.equal(db.delete_range([]u8("pair-001-a"), []u8("pair-004-z")), nil, "delete_range")
+	t.equal(db.compact_range(nil, nil), nil, "compact_range")
+	ffs.mu.lock()
+	for _, snap := range ffs.crashes {
+		points = append(points, CrashPoint{fs: snap, synced_upto: 0})
+	}
+	ffs.crashes = nil
+	ffs.mu.unlock()
+
+	t.equal(db.verify(), nil, "verify live db")
+	t.equal(db.close(), nil, "close live db")
+	t.equal(ffs.open_reads.load(), 0, "no leaked read handles")
+	t.equal(ffs.open_writes.load(), 0, "no leaked write handles")
+	t.equal(ffs.open_locks.load(), 0, "no leaked locks")
+
+	t.assert(len(points) >= 30, "captured many crash points across writes/flushes/compactions")
+
+	// Reopen EVERY crash snapshot and assert:
+	// 1. open() and verify() succeed cleanly
+	// 2. Every synced batch up to synced_upto is present
+	// 3. Every batch is all-or-nothing (pair-a iff pair-b)
+	// 4. Post-recovery writes succeed
+	for i, cp := range points {
+		ro_ffs := new_fault_fs(cp.fs)
+		ropts := opts
+		ropts.fs = ro_ffs
+		rdb, rerr := open("/crash_matrix", ropts)
+		t.equal(rerr, nil, fmt.sprintf("reopen crash point %d", i))
+		t.equal(rdb.verify(), nil, fmt.sprintf("verify crash point %d", i))
+
+		for b_idx := 1; b_idx <= 16; b_idx++ {
+			ka := []u8(fmt.sprintf("pair-%03d-a", b_idx))
+			kb := []u8(fmt.sprintf("pair-%03d-b", b_idx))
+			va, ea := rdb.get(ka)
+			vb, eb := rdb.get(kb)
+			has_a := ea == nil
+			has_b := eb == nil
+			// Atomicity: a WriteBatch pair can never be torn in half!
+			t.equal(has_a, has_b, fmt.sprintf("batch %d atomicity at crash %d", b_idx, i))
+			if b_idx <= cp.synced_upto {
+				t.assert(has_a, fmt.sprintf("synced batch %d must survive crash %d", b_idx, i))
+				t.assert(bytes.equal(va, []u8(fmt.sprintf("small-v-%03d", b_idx))), "small val intact")
+				t.assert(bytes.equal(vb, make_blob_payload(fmt.sprintf("blob-v-%03d:", b_idx), 400)), "blob val intact")
+			}
+		}
+
+		// Ensure recovered DB accepts new writes cleanly.
+		t.equal(rdb.set([]u8("post-crash-key"), []u8("alive")), nil, "post-crash write")
+		t.equal(rdb.verify(), nil, "post-crash verify")
+		t.equal(rdb.close(), nil, "close recovered db")
+		t.equal(ro_ffs.open_reads.load(), 0, "recovered no read handle leaks")
+		t.equal(ro_ffs.open_writes.load(), 0, "recovered no write handle leaks")
+		t.equal(ro_ffs.open_locks.load(), 0, "recovered no lock leaks")
+	}
+
+	t.equal(global_live_mmaps.load(), mmaps_before, "zero off-heap mmap leaks across crash matrix")
+}
+
+fn test_io_error_injection_and_recovery(t *testing.T) void {
+	mmaps_before := global_live_mmaps.load()
+
+	// Inject an EIO at every mutating filesystem call N = 1..32 across writes,
+	// flushes, blob creation, and compaction.
+	injected_hits := 0
+	for fail_at := 1; fail_at <= 32; fail_at++ {
+		base := new_mem_fs()
+		ffs := new_fault_fs(base)
+		opts := Options{
+			fs: ffs,
+			memtable_size: 4096,
+			block_size: 512,
+			blob_threshold: 256,
+			blob_gc_ratio: 0.4,
+			target_file_size: 4096,
+			base_level_bytes: 8192,
+			compression: Compression.zstd,
+			sync_writes: true,
+		}
+
+		db, err := open("/eio_test", opts)
+		t.equal(err, nil, "open")
+
+		// Seed durable baseline data before arming fault injection.
+		for i := 0; i < 6; i++ {
+			k := []u8(fmt.sprintf("base-%02d", i))
+			v := make_blob_payload(fmt.sprintf("base-%02d:", i), 320)
+			t.equal(db.set(k, v), nil, "seed base")
+		}
+		t.equal(db.flush(), nil, "seed flush")
+
+		// Arm single I/O failure on the fail_at-th mutating FS call.
+		ffs.arm_fail_after(fail_at)
+		acked := make(map[str][]u8)
+		hit_err := false
+
+		for i := 0; i < 10 && !hit_err; i++ {
+			k := []u8(fmt.sprintf("dyn-%02d", i))
+			v := make_blob_payload(fmt.sprintf("dyn-%02d:", i), 320)
+			if serr := db.set(k, v); serr != nil {
+				hit_err = true
+				break
+			}
+			acked[str(k)] = v
+			if i % 3 == 2 {
+				if ferr := db.flush(); ferr != nil {
+					hit_err = true
+					break
+				}
+			}
+		}
+		if !hit_err {
+			if cerr := db.compact_range(nil, nil); cerr != nil {
+				hit_err = true
+			}
+		}
+		if ffs.injected_count > 0 {
+			injected_hits++
+		}
+
+		ffs.disarm()
+		_ = db.close()
+		t.equal(ffs.open_reads.load(), 0, "no read leaks after EIO")
+		t.equal(ffs.open_writes.load(), 0, "no write leaks after EIO")
+		t.equal(ffs.open_locks.load(), 0, "no lock leaks after EIO")
+
+		// Reopen on crash snapshot (discarding any unsynced debris from failed ops)
+		// and verify baseline + every acknowledged synced write survived!
+		crashed := base.crash_snapshot()
+		ro_ffs := new_fault_fs(crashed)
+		ropts := opts
+		ropts.fs = ro_ffs
+		db2, err2 := open("/eio_test", ropts)
+		t.equal(err2, nil, fmt.sprintf("reopen after EIO fail_at=%d", fail_at))
+		t.equal(db2.verify(), nil, fmt.sprintf("verify after EIO fail_at=%d", fail_at))
+
+		for i := 0; i < 6; i++ {
+			k := []u8(fmt.sprintf("base-%02d", i))
+			want := make_blob_payload(fmt.sprintf("base-%02d:", i), 320)
+			got, gerr := db2.get(k)
+			t.equal(gerr, nil, "baseline survived EIO")
+			t.assert(bytes.equal(got, want), "baseline bytes intact")
+		}
+		for ks, want := range acked {
+			got, gerr := db2.get([]u8(ks))
+			t.equal(gerr, nil, fmt.sprintf("acked key %s survived EIO fail_at=%d", ks, fail_at))
+			t.assert(bytes.equal(got, want), "acked bytes intact")
+		}
+
+		t.equal(db2.set([]u8("recovered"), []u8("ok")), nil, "writable after EIO recovery")
+		t.equal(db2.close(), nil, "close recovered")
+		t.equal(ro_ffs.open_reads.load(), 0, "recovered no read leaks")
+		t.equal(ro_ffs.open_writes.load(), 0, "recovered no write leaks")
+		t.equal(ro_ffs.open_locks.load(), 0, "recovered no lock leaks")
+	}
+
+	t.assert(injected_hits >= 15, "actually exercised many distinct EIO injection points")
+	t.equal(global_live_mmaps.load(), mmaps_before, "zero off-heap mmap leaks after EIO suite")
+}
+
+fn clone_mem_fs_with_bitflip(src *MemFS, path str, offset i64) *MemFS {
+	snap := src.crash_snapshot()
+	p := clean_mem_path(path)
+	snap.mu.lock()
+	if inode, ok := snap.files[p]; ok && offset >= 0 && offset < len(inode.data) {
+		inode.data[offset] = inode.data[offset] ^ 0x5a
+		inode.synced_data = clone_bytes(inode.data)
+	}
+	snap.mu.unlock()
+	return snap
+}
+
+fn clone_mem_fs_with_truncate(src *MemFS, path str, new_len i64) *MemFS {
+	snap := src.crash_snapshot()
+	p := clean_mem_path(path)
+	snap.mu.lock()
+	if inode, ok := snap.files[p]; ok && new_len >= 0 && new_len < len(inode.data) {
+		inode.data = clone_bytes(inode.data[:new_len])
+		inode.synced_data = clone_bytes(inode.data)
+	}
+	snap.mu.unlock()
+	return snap
+}
+
+fn test_bitflip_corruption_detection(t *testing.T) void {
+	mmaps_before := global_live_mmaps.load()
+
+	base := new_mem_fs()
+	opts := Options{
+		fs: base,
+		memtable_size: 4096,
+		block_size: 256,
+		index_block_size: 256,
+		blob_threshold: 256,
+		compression: Compression.zstd,
+		filter_policy: FilterPolicy.hybrid,
+		sync_writes: true,
+	}
+
+	db, err := open("/corrupt_test", opts)
+	t.equal(err, nil, "open")
+
+	for i := 0; i < 40; i++ {
+		k := []u8(fmt.sprintf("key-%04d", i))
+		var v []u8
+		if i % 4 == 0 {
+			v = make_blob_payload(fmt.sprintf("b-%04d:", i), 512)
+		} else {
+			v = []u8(fmt.sprintf("val-%04d-payload", i))
+		}
+		t.equal(db.set(k, v), nil, "set")
+	}
+	t.equal(db.delete_range([]u8("key-0010"), []u8("key-0015")), nil, "rangedel")
+	t.equal(db.compact_range(nil, nil), nil, "compact")
+	t.equal(db.verify(), nil, "baseline verify")
+	t.equal(db.close(), nil, "close")
+
+	names, lerr := base.list("/corrupt_test")
+	t.equal(lerr, nil, "list")
+
+	var sst_path str = ""
+	var blob_path str = ""
+	var manifest_path str = ""
+	for _, name := range names {
+		full := filepath.join("/corrupt_test", name)
+		if strings.has_suffix(name, ".sst") && sst_path == "" {
+			sst_path = full
+		} else if strings.has_suffix(name, ".blob") && blob_path == "" {
+			blob_path = full
+		} else if strings.has_prefix(name, "MANIFEST-") && manifest_path == "" {
+			manifest_path = full
+		}
+	}
+	t.assert(sst_path != "", "found sst file")
+	t.assert(blob_path != "", "found blob file")
+	t.assert(manifest_path != "", "found manifest file")
+
+	// 1. Corrupt SST at multiple offsets (data block, middle, and footer) + truncation.
+	sst_sz, _ := base.stat_size(sst_path)
+	sst_offsets := []i64{10, sst_sz / 2, sst_sz - 10, sst_sz - 1}
+	for _, off := range sst_offsets {
+		c_fs := clone_mem_fs_with_bitflip(base, sst_path, off)
+		copts := opts
+		copts.fs = c_fs
+		cdb, cerr := open("/corrupt_test", copts)
+		if cerr == nil {
+			verr := cdb.verify()
+			t.assert(verr != nil, fmt.sprintf("sst bitflip at %d must be detected by verify()", off))
+			_ = cdb.close()
+		}
+	}
+	// Truncate SST.
+	{
+		c_fs := clone_mem_fs_with_truncate(base, sst_path, sst_sz / 2)
+		copts := opts
+		copts.fs = c_fs
+		cdb, cerr := open("/corrupt_test", copts)
+		if cerr == nil {
+			t.assert(cdb.verify() != nil, "truncated sst detected")
+			_ = cdb.close()
+		}
+	}
+
+	// 2. Corrupt blob file at live payload records (first & last) and footer + truncation.
+	blob_sz, _ := base.stat_size(blob_path)
+	blob_offsets := []i64{4, blob_sz - blob_footer_size - 4, blob_sz - 12, blob_sz - 2}
+	for _, off := range blob_offsets {
+		c_fs := clone_mem_fs_with_bitflip(base, blob_path, off)
+		copts := opts
+		copts.fs = c_fs
+		cdb, cerr := open("/corrupt_test", copts)
+		t.equal(cerr, nil, "open succeeds before reading corrupt blob")
+		t.assert(cdb.verify() != nil, fmt.sprintf("blob bitflip at %d detected by verify()", off))
+		_ = cdb.close()
+	}
+
+	// 3. Corrupt MANIFEST: open() must fail cleanly (never panic or silently lose files).
+	man_sz, _ := base.stat_size(manifest_path)
+	if man_sz > 10 {
+		c_fs := clone_mem_fs_with_bitflip(base, manifest_path, 8)
+		copts := opts
+		copts.fs = c_fs
+		cdb, cerr := open("/corrupt_test", copts)
+		if cerr == nil {
+			_ = cdb.close()
+			t.assert(false, "corrupt MANIFEST should have failed open()")
+		}
+	}
+
+	// 4. Corrupt WAL with strict_recovery = true vs false.
+	wfs := new_mem_fs()
+	wopts := opts
+	wopts.fs = wfs
+	wopts.memtable_size = 64 * 1024
+	wdb, werr := open("/wal_corrupt", wopts)
+	t.equal(werr, nil, "open wal test")
+	t.equal(wdb.set([]u8("k1"), []u8("v1")), nil, "set k1")
+	t.equal(wdb.set([]u8("k2"), []u8("v2")), nil, "set k2")
+	t.equal(wdb.set([]u8("k3"), []u8("v3")), nil, "set k3")
+	t.equal(wdb.close(), nil, "close wal test")
+
+	// Find active WAL and flip a bit near the end (inside k3's record).
+	wnames, _ := wfs.list("/wal_corrupt")
+	var wal_path str = ""
+	for _, name := range wnames {
+		if strings.has_suffix(name, ".wal") {
+			wal_path = filepath.join("/wal_corrupt", name)
+		}
+	}
+	t.assert(wal_path != "", "found wal")
+	wsz, _ := wfs.stat_size(wal_path)
+
+	strict_fs := clone_mem_fs_with_bitflip(wfs, wal_path, wsz - 3)
+	sopts := wopts
+	sopts.fs = strict_fs
+	sopts.strict_recovery = true
+	sdb, serr := open("/wal_corrupt", sopts)
+	if serr == nil {
+		_ = sdb.close()
+		t.assert(false, "strict_recovery must fail on corrupted WAL byte")
+	}
+
+	// Non-strict recovery stops cleanly before the corrupted tail record without panicking.
+	lenient_fs := clone_mem_fs_with_bitflip(wfs, wal_path, wsz - 3)
+	lopts := wopts
+	lopts.fs = lenient_fs
+	lopts.strict_recovery = false
+	ldb, lerr2 := open("/wal_corrupt", lopts)
+	t.equal(lerr2, nil, "lenient recovery succeeds on corrupt tail")
+	v1, e1 := ldb.get([]u8("k1"))
+	t.equal(e1, nil, "k1 survived before corrupt tail")
+	t.assert(bytes.equal(v1, []u8("v1")), "k1 value intact")
+	t.equal(ldb.close(), nil, "close lenient db")
+
+	// 5. Random fuzz bit-flips across SST/blob must never panic.
+	rng := rand.seeded(0xbadc0ffee1234567)
+	for trial := 0; trial < 20; trial++ {
+		target := sst_path
+		sz := sst_sz
+		if trial % 2 == 1 {
+			target = blob_path
+			sz = blob_sz
+		}
+		off := i64(rng.next_u64() % u64(sz))
+		c_fs := clone_mem_fs_with_bitflip(base, target, off)
+		copts := opts
+		copts.fs = c_fs
+		cdb, cerr := open("/corrupt_test", copts)
+		if cerr == nil {
+			_ = cdb.verify()
+			_ = cdb.close()
+		}
+	}
+
+	t.equal(global_live_mmaps.load(), mmaps_before, "zero off-heap mmap leaks after corruption suite")
+}

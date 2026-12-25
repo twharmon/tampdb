@@ -1,0 +1,251 @@
+import (
+	"atomic"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math/rand"
+	"task"
+	"testing"
+)
+
+fn encode_account_val(bal i64, big bool) []u8 {
+	sz := 8
+	if big {
+		// Exceed blob_threshold so account values exercise blob separation + GC under concurrency.
+		sz = 400
+	}
+	buf := make([]u8, sz)
+	binary.little_endian().put_u64(buf[:8], u64(bal))
+	for i := 8; i < sz; i++ {
+		buf[i] = u8('a' + (i % 26))
+	}
+	return buf
+}
+
+fn decode_account_val(buf []u8) (i64, bool) {
+	if len(buf) < 8 {
+		return 0, false
+	}
+	return i64(binary.little_endian().u64(buf[:8])), true
+}
+
+// Multi-task SSI linearizability & background concurrency stress test.
+//
+// Runs 6 concurrent SSI transaction workers transferring funds between 16 accounts
+// (stored as both inline and blob values), 2 concurrent snapshot auditors scanning
+// forward and reverse to verify strict total-balance conservation on every snapshot,
+// and a maintenance worker running flushes, blob GC, verify(), and live checkpoints,
+// all while background flush/compaction workers run continuously.
+fn test_concurrent_ssi_bank_conservation_and_checkpoints(t *testing.T) void {
+	mmaps_before := global_live_mmaps.load()
+
+	mem := new_mem_fs()
+	ffs := new_fault_fs(mem)
+	opts := Options{
+		fs: ffs,
+		memtable_size: 4096,
+		block_size: 256,
+		index_block_size: 256,
+		cache_size: 32 * 1024,
+		bloom_bits: 10,
+		filter_policy: FilterPolicy.hybrid,
+		blob_threshold: 256,
+		blob_gc_ratio: 0.4,
+		compression: Compression.zstd,
+		target_file_size: 4096,
+		base_level_bytes: 8192,
+		sync_writes: false,
+	}
+
+	num_accounts := 16
+	init_bal := 1000
+	expected_total := num_accounts * init_bal
+
+	var committed_txs atomic.I64
+	var conflicts atomic.I64
+	var audits_ok atomic.I64
+	var writers_done atomic.Bool
+	var checkpoints []str
+
+	err := task.scope((bg_scope task.Scope) error => {
+		db := try open("/bank_stress", opts)
+		db.start_background(bg_scope)
+
+		// Seed 16 accounts.
+		for a := 0; a < num_accounts; a++ {
+			k := []u8(fmt.sprintf("acct-%02d", a))
+			try db.set(k, encode_account_val(init_bal, a % 2 == 0))
+		}
+		try db.flush()
+
+		werr := task.scope((ws task.Scope) error => {
+			// 6 concurrent SSI transfer workers.
+			for w := 0; w < 6; w++ {
+				wid := w
+				ws.spawn(() error => {
+					rng := rand.seeded(0x77770000 ^ u64(wid + 1))
+					for step := 0; step < 30; step++ {
+						src := i64(rng.next_u64() % u64(num_accounts))
+						dst := i64(rng.next_u64() % u64(num_accounts))
+						if dst == src {
+							dst = (src + 1) % num_accounts
+						}
+						amt := 1 + i64(rng.next_u64() % 50)
+						ks := []u8(fmt.sprintf("acct-%02d", src))
+						kd := []u8(fmt.sprintf("acct-%02d", dst))
+
+						for {
+							uerr := db.update((tx *Tx) error => {
+								vs := try tx.get(ks)
+								vd := try tx.get(kd)
+								bs, ok1 := decode_account_val(vs)
+								bd, ok2 := decode_account_val(vd)
+								if !ok1 || !ok2 {
+									return err_corrupt()
+								}
+								if bs < amt {
+									return nil
+								}
+								try tx.set(ks, encode_account_val(bs - amt, (step + wid) % 2 == 0))
+								try tx.set(kd, encode_account_val(bd + amt, (step + wid) % 2 == 1))
+								return nil
+							})
+							if uerr == nil {
+								_ = committed_txs.add(1)
+								break
+							}
+							if errors.is(uerr, err_conflict()) {
+								_ = conflicts.add(1)
+								continue
+							}
+							return uerr
+						}
+					}
+					return nil
+				})
+			}
+
+			// 2 concurrent snapshot auditors (forward & reverse scans).
+			for a := 0; a < 2; a++ {
+				aid := a
+				ws.spawn(() error => {
+					for iter_idx := 0; iter_idx < 40; iter_idx++ {
+						verr := db.view((snap *Snapshot) error => {
+							it := try snap.scan([]u8("acct-00"), []u8("acct-99"))
+							defer it.close()
+							sum := 0
+							cnt := 0
+							if (iter_idx + aid) % 2 == 0 {
+								for ok := it.first(); ok; ok = it.next() {
+									b, dec := decode_account_val(it.value())
+									if !dec {
+										return err_corrupt()
+									}
+									sum += b
+									cnt++
+								}
+							} else {
+								for ok := it.last(); ok; ok = it.prev() {
+									b, dec := decode_account_val(it.value())
+									if !dec {
+										return err_corrupt()
+									}
+									sum += b
+									cnt++
+								}
+							}
+							try it.err()
+							if cnt != num_accounts {
+								return errors.new(fmt.sprintf("audit saw %d accounts, want %d", cnt, num_accounts))
+							}
+							if sum != expected_total {
+								return errors.new(fmt.sprintf("conservation violated! sum=%d want=%d", sum, expected_total))
+							}
+							return nil
+						})
+						if verr != nil {
+							return verr
+						}
+						_ = audits_ok.add(1)
+						if writers_done.load() {
+							break
+						}
+					}
+					return nil
+				})
+			}
+
+			// 1 maintenance worker: live checkpoints + flush + blob GC + online verify().
+			ws.spawn(() error => {
+				for cp := 0; cp < 3; cp++ {
+					try db.flush()
+					try db.compact_blobs()
+					try db.verify()
+					cp_dir := fmt.sprintf("/bank_cp_%d", cp)
+					try db.checkpoint(cp_dir)
+					checkpoints = append(checkpoints, cp_dir)
+				}
+				return nil
+			})
+			return nil
+		})
+		writers_done.store(true)
+
+		// Final verification on live DB before closing.
+		if werr == nil {
+			werr = db.verify()
+		}
+		if werr == nil {
+			werr = db.view((snap *Snapshot) error => {
+				sum := 0
+				for a := 0; a < num_accounts; a++ {
+					v := try snap.get([]u8(fmt.sprintf("acct-%02d", a)))
+					b, dec := decode_account_val(v)
+					if !dec {
+						return err_corrupt()
+					}
+					sum += b
+				}
+				if sum != expected_total {
+					return errors.new(fmt.sprintf("final conservation failed: %d != %d", sum, expected_total))
+				}
+				return nil
+			})
+		}
+		cerr := db.close()
+		if werr != nil {
+			return werr
+		}
+		return cerr
+	})
+	t.equal(err, nil, "concurrent SSI stress run")
+	t.equal(committed_txs.load(), 180, "all 180 SSI transfers completed")
+	t.assert(audits_ok.load() >= 10, "auditors ran many concurrent checks")
+	t.equal(ffs.open_reads.load(), 0, "zero leaked read handles after stress")
+	t.equal(ffs.open_writes.load(), 0, "zero leaked write handles after stress")
+	t.equal(ffs.open_locks.load(), 0, "zero leaked locks after stress")
+
+	// Open every mid-storm checkpoint and verify conservation + db.verify()!
+	for _, cp_dir := range checkpoints {
+		cp_opts := opts
+		cp_opts.fs = ffs
+		cp_db, cerr := open(cp_dir, cp_opts)
+		t.equal(cerr, nil, "open checkpoint " + cp_dir)
+		t.equal(cp_db.verify(), nil, "verify checkpoint " + cp_dir)
+		sum := 0
+		for a := 0; a < num_accounts; a++ {
+			v, gerr := cp_db.get([]u8(fmt.sprintf("acct-%02d", a)))
+			t.equal(gerr, nil, "checkpoint get")
+			b, dec := decode_account_val(v)
+			t.assert(dec, "checkpoint decode")
+			sum += b
+		}
+		t.equal(sum, expected_total, "checkpoint conservation invariant")
+		t.equal(cp_db.close(), nil, "close checkpoint")
+	}
+
+	t.equal(ffs.open_reads.load(), 0, "zero leaked read handles after checkpoints")
+	t.equal(ffs.open_writes.load(), 0, "zero leaked write handles after checkpoints")
+	t.equal(ffs.open_locks.load(), 0, "zero leaked locks after checkpoints")
+	t.equal(global_live_mmaps.load(), mmaps_before, "zero off-heap mmap leaks after SSI stress")
+}

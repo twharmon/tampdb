@@ -75,8 +75,14 @@ pub type Tx struct {
 
 // Starts a new optimistic MVCC read-write transaction.
 pub fn (db *DB) begin() (*Tx, error) {
-	snap := try db.snapshot()
+	// Acquire tx_mu before taking the snapshot so commit_group/commit_single_direct
+	// cannot advance visible_seq and prune commit_log before this tx registers its read_seq.
 	db.tx_mu.lock()
+	snap, err := db.snapshot()
+	if err != nil {
+		db.tx_mu.unlock()
+		return nil, err
+	}
 	db.active_tx_seqs = append(db.active_tx_seqs, snap.seq)
 	_ = db.active_txs.add(1)
 	db.tx_mu.unlock()

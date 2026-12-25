@@ -1,0 +1,673 @@
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"math/rand"
+	"slices"
+	"strings"
+	"task"
+	"testing"
+)
+
+// Pebble-style metamorphic test suite.
+//
+// Generates one deterministic randomized operation trace (puts, deletes, range
+// deletes, batches, snapshots, optimistic SSI transactions, flushes, compactions,
+// blob GC, forward/reverse/direction-switching scans, and reopen cycles) and
+// executes that exact trace against 8 radically different Options configurations.
+// Every configuration must produce bit-for-bit identical observable results,
+// match an independent in-memory reference model, pass db.verify(), and leak
+// zero off-heap mmap regions.
+
+type MetaOpKind enum u8 {
+	set = 0
+	del = 1
+	del_range = 2
+	batch = 3
+	get = 4
+	get_into = 5
+	has = 6
+	scan_fwd = 7
+	scan_rev = 8
+	scan_zigzag = 9
+	flush = 10
+	compact = 11
+	compact_blobs = 12
+	snap_open = 13
+	snap_get = 14
+	snap_close = 15
+	tx_commit = 16
+	tx_rollback = 17
+	reopen = 18
+}
+
+type MetaOp struct {
+	kind    MetaOpKind
+	k1      str
+	k2      str
+	val     []u8
+	val2    []u8
+	snap_id i64
+}
+
+fn generate_metamorphic_trace(seed u64, num_ops i64) []MetaOp {
+	rng := rand.seeded(seed)
+	key_space := 48
+	mk_key := (idx i64) str => fmt.sprintf("mkey-%03d", idx)
+	mk_val := (tag i64, big bool) []u8 => {
+		if big {
+			return make_blob_payload(fmt.sprintf("big-%05d:", tag), 160 + (tag % 180))
+		}
+		return []u8(fmt.sprintf("val-%05d", tag))
+	}
+
+	ops := make([]MetaOp, 0, num_ops)
+	live_snaps := 0
+	for step := 0; step < num_ops; step++ {
+		r := i64(rng.next_u64() % 100)
+		k1 := mk_key(i64(rng.next_u64() % u64(key_space)))
+		k2 := mk_key(i64(rng.next_u64() % u64(key_space)))
+		big := (rng.next_u64() % 3) == 0
+
+		if r < 22 {
+			ops = append(ops, MetaOp{kind: MetaOpKind.set, k1: k1, val: mk_val(step, big)})
+		} else if r < 30 {
+			ops = append(ops, MetaOp{kind: MetaOpKind.del, k1: k1})
+		} else if r < 36 {
+			lo := k1
+			hi := k2
+			if lo > hi {
+				lo, hi = hi, lo
+			}
+			ops = append(ops, MetaOp{kind: MetaOpKind.del_range, k1: lo, k2: hi})
+		} else if r < 43 {
+			ops = append(ops, MetaOp{
+				kind: MetaOpKind.batch,
+				k1: k1,
+				k2: k2,
+				val: mk_val(step * 2, big),
+				val2: mk_val(step * 2 + 1, !big),
+			})
+		} else if r < 53 {
+			ops = append(ops, MetaOp{kind: MetaOpKind.get, k1: k1})
+		} else if r < 59 {
+			ops = append(ops, MetaOp{kind: MetaOpKind.get_into, k1: k1})
+		} else if r < 64 {
+			ops = append(ops, MetaOp{kind: MetaOpKind.has, k1: k1})
+		} else if r < 70 {
+			lo := k1
+			hi := k2
+			if lo > hi {
+				lo, hi = hi, lo
+			}
+			ops = append(ops, MetaOp{kind: MetaOpKind.scan_fwd, k1: lo, k2: hi})
+		} else if r < 76 {
+			lo := k1
+			hi := k2
+			if lo > hi {
+				lo, hi = hi, lo
+			}
+			ops = append(ops, MetaOp{kind: MetaOpKind.scan_rev, k1: lo, k2: hi})
+		} else if r < 81 {
+			ops = append(ops, MetaOp{kind: MetaOpKind.scan_zigzag, k1: k1})
+		} else if r < 85 {
+			ops = append(ops, MetaOp{kind: MetaOpKind.flush})
+		} else if r < 87 {
+			ops = append(ops, MetaOp{kind: MetaOpKind.compact})
+		} else if r < 89 {
+			ops = append(ops, MetaOp{kind: MetaOpKind.compact_blobs})
+		} else if r < 92 {
+			ops = append(ops, MetaOp{kind: MetaOpKind.snap_open})
+			live_snaps++
+		} else if r < 94 && live_snaps > 0 {
+			ops = append(ops, MetaOp{kind: MetaOpKind.snap_get, k1: k1, snap_id: i64(rng.next_u64() % u64(live_snaps))})
+		} else if r < 96 && live_snaps > 0 {
+			ops = append(ops, MetaOp{kind: MetaOpKind.snap_close, snap_id: i64(rng.next_u64() % u64(live_snaps))})
+			live_snaps--
+		} else if r < 98 {
+			ops = append(ops, MetaOp{
+				kind: MetaOpKind.tx_commit,
+				k1: k1,
+				k2: k2,
+				val: mk_val(step + 10000, big),
+			})
+		} else if r < 99 {
+			ops = append(ops, MetaOp{
+				kind: MetaOpKind.tx_rollback,
+				k1: k1,
+				val: mk_val(step + 20000, big),
+			})
+		} else {
+			// Close all active snapshots before reopen.
+			for live_snaps > 0 {
+				ops = append(ops, MetaOp{kind: MetaOpKind.snap_close, snap_id: 0})
+				live_snaps--
+			}
+			ops = append(ops, MetaOp{kind: MetaOpKind.reopen})
+		}
+	}
+	for live_snaps > 0 {
+		ops = append(ops, MetaOp{kind: MetaOpKind.snap_close, snap_id: 0})
+		live_snaps--
+	}
+	return ops
+}
+
+// Reference in-memory oracle computing the exact expected output trace.
+fn run_metamorphic_oracle(ops []MetaOp) []str {
+	state := make(map[str][]u8)
+	var snaps []map[str][]u8
+	var out []str
+
+	sorted_keys := () []str => {
+		var ks []str
+		for k := range state {
+			ks = append(ks, k)
+		}
+		slices.sort(ks)
+		return ks
+	}
+
+	clone_map := () map[str][]u8 => {
+		m := make(map[str][]u8)
+		for k, v := range state {
+			m[k] = clone_bytes(v)
+		}
+		return m
+	}
+
+	for _, op := range ops {
+		if op.kind == MetaOpKind.set {
+			state[op.k1] = clone_bytes(op.val)
+		} else if op.kind == MetaOpKind.del {
+			delete(state, op.k1)
+		} else if op.kind == MetaOpKind.del_range {
+			if op.k1 < op.k2 {
+				var drop []str
+				for k := range state {
+					if k >= op.k1 && k < op.k2 {
+						drop = append(drop, k)
+					}
+				}
+				for _, k := range drop {
+					delete(state, k)
+				}
+			}
+		} else if op.kind == MetaOpKind.batch {
+			state[op.k1] = clone_bytes(op.val)
+			if op.k1 != op.k2 {
+				delete(state, op.k2)
+			} else {
+				state[op.k2] = clone_bytes(op.val2)
+			}
+		} else if op.kind == MetaOpKind.get || op.kind == MetaOpKind.get_into {
+			if v, ok := state[op.k1]; ok {
+				out = append(out, fmt.sprintf("G:%s=%d:%s", op.k1, len(v), str(v[:min_i64(len(v), 12)])))
+			} else {
+				out = append(out, fmt.sprintf("G:%s=NF", op.k1))
+			}
+		} else if op.kind == MetaOpKind.has {
+			_, ok := state[op.k1]
+			out = append(out, fmt.sprintf("H:%s=%v", op.k1, ok))
+		} else if op.kind == MetaOpKind.scan_fwd {
+			ks := sorted_keys()
+			var parts []str
+			for _, k := range ks {
+				if k >= op.k1 && k < op.k2 {
+					v := state[k]
+					parts = append(parts, fmt.sprintf("%s=%d", k, len(v)))
+				}
+			}
+			out = append(out, "SF:" + strings.join(parts, ","))
+		} else if op.kind == MetaOpKind.scan_rev {
+			ks := sorted_keys()
+			var parts []str
+			for i := len(ks) - 1; i >= 0; i-- {
+				k := ks[i]
+				if k >= op.k1 && k < op.k2 {
+					v := state[k]
+					parts = append(parts, fmt.sprintf("%s=%d", k, len(v)))
+				}
+			}
+			out = append(out, "SR:" + strings.join(parts, ","))
+		} else if op.kind == MetaOpKind.scan_zigzag {
+			// SeekGE(k1), Next, Prev, Next, SeekLT(k1), Prev, Next
+			ks := sorted_keys()
+			pos := len(ks)
+			for i, k := range ks {
+				if k >= op.k1 {
+					pos = i
+					break
+				}
+			}
+			var parts []str
+			rec_pos := (p i64) void => {
+				if p >= 0 && p < len(ks) {
+					parts = append(parts, fmt.sprintf("%s=%d", ks[p], len(state[ks[p]])))
+				} else {
+					parts = append(parts, "END")
+				}
+			}
+			rec_pos(pos)
+			if pos < len(ks) {
+				pos++
+				rec_pos(pos)
+			}
+			if pos < len(ks) {
+				pos--
+				rec_pos(pos)
+			}
+			// SeekLT(k1)
+			lt := -1
+			for i := len(ks) - 1; i >= 0; i-- {
+				if ks[i] < op.k1 {
+					lt = i
+					break
+				}
+			}
+			rec_pos(lt)
+			if lt >= 0 {
+				lt--
+				rec_pos(lt)
+			}
+			if lt >= 0 {
+				lt++
+				rec_pos(lt)
+			}
+			out = append(out, "ZZ:" + strings.join(parts, ","))
+		} else if op.kind == MetaOpKind.snap_open {
+			snaps = append(snaps, clone_map())
+		} else if op.kind == MetaOpKind.snap_get {
+			sm := snaps[op.snap_id]
+			if v, ok := sm[op.k1]; ok {
+				out = append(out, fmt.sprintf("SG:%s=%d:%s", op.k1, len(v), str(v[:min_i64(len(v), 12)])))
+			} else {
+				out = append(out, fmt.sprintf("SG:%s=NF", op.k1))
+			}
+		} else if op.kind == MetaOpKind.snap_close {
+			snaps = slices.delete(snaps, op.snap_id, op.snap_id + 1)
+		} else if op.kind == MetaOpKind.tx_commit {
+			// Read k1, set k1=val, read-your-own-write k1, delete k2 if k2 != k1.
+			if v, ok := state[op.k1]; ok {
+				out = append(out, fmt.sprintf("TXR:%s=%d", op.k1, len(v)))
+			} else {
+				out = append(out, fmt.sprintf("TXR:%s=NF", op.k1))
+			}
+			state[op.k1] = clone_bytes(op.val)
+			out = append(out, fmt.sprintf("TXRYW:%s=%d", op.k1, len(op.val)))
+			if op.k2 != op.k1 {
+				delete(state, op.k2)
+			}
+		} else if op.kind == MetaOpKind.tx_rollback {
+			// Local write must be visible inside tx, then discarded on rollback.
+			out = append(out, fmt.sprintf("TXRB:%s=%d", op.k1, len(op.val)))
+		}
+	}
+	return out
+}
+
+fn min_i64(a i64, b i64) i64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+fn run_metamorphic_db(t *testing.T, name str, base_opts Options, use_bg bool, ops []MetaOp) []str {
+	mmaps_before := global_live_mmaps.load()
+	mem := new_mem_fs()
+	ffs := new_fault_fs(mem)
+	opts := base_opts
+	opts.fs = ffs
+	opts.sync_writes = true
+
+	var out []str
+	dir := "/meta_" + name
+
+	run_body := (db *DB) error => {
+		var snaps []*Snapshot
+		vbuf := make([]u8, 0, 256)
+
+		for _, op := range ops {
+			if op.kind == MetaOpKind.set {
+				try db.set([]u8(op.k1), op.val)
+			} else if op.kind == MetaOpKind.del {
+				try db.delete([]u8(op.k1))
+			} else if op.kind == MetaOpKind.del_range {
+				try db.delete_range([]u8(op.k1), []u8(op.k2))
+			} else if op.kind == MetaOpKind.batch {
+				b := new_batch()
+				b.set([]u8(op.k1), op.val)
+				if op.k1 != op.k2 {
+					b.delete([]u8(op.k2))
+				} else {
+					b.set([]u8(op.k2), op.val2)
+				}
+				try db.apply(b, true)
+			} else if op.kind == MetaOpKind.get {
+				v, gerr := db.get([]u8(op.k1))
+				if gerr != nil {
+					if !errors.is(gerr, err_not_found()) {
+						return gerr
+					}
+					out = append(out, fmt.sprintf("G:%s=NF", op.k1))
+				} else {
+					out = append(out, fmt.sprintf("G:%s=%d:%s", op.k1, len(v), str(v[:min_i64(len(v), 12)])))
+				}
+			} else if op.kind == MetaOpKind.get_into {
+				v, gerr := db.get_into([]u8(op.k1), vbuf)
+				if gerr != nil {
+					if !errors.is(gerr, err_not_found()) {
+						return gerr
+					}
+					out = append(out, fmt.sprintf("G:%s=NF", op.k1))
+				} else {
+					vbuf = v
+					out = append(out, fmt.sprintf("G:%s=%d:%s", op.k1, len(v), str(v[:min_i64(len(v), 12)])))
+				}
+			} else if op.kind == MetaOpKind.has {
+				ok := try db.has([]u8(op.k1))
+				out = append(out, fmt.sprintf("H:%s=%v", op.k1, ok))
+			} else if op.kind == MetaOpKind.scan_fwd {
+				it := try db.scan([]u8(op.k1), []u8(op.k2))
+				var parts []str
+				for ok := it.first(); ok; ok = it.next() {
+					parts = append(parts, fmt.sprintf("%s=%d", str(it.key()), len(it.value())))
+				}
+				ierr := it.err()
+				cerr := it.close()
+				if ierr != nil {
+					return ierr
+				}
+				if cerr != nil {
+					return cerr
+				}
+				out = append(out, "SF:" + strings.join(parts, ","))
+			} else if op.kind == MetaOpKind.scan_rev {
+				it := try db.scan([]u8(op.k1), []u8(op.k2))
+				var parts []str
+				for ok := it.last(); ok; ok = it.prev() {
+					parts = append(parts, fmt.sprintf("%s=%d", str(it.key()), len(it.value())))
+				}
+				ierr := it.err()
+				cerr := it.close()
+				if ierr != nil {
+					return ierr
+				}
+				if cerr != nil {
+					return cerr
+				}
+				out = append(out, "SR:" + strings.join(parts, ","))
+			} else if op.kind == MetaOpKind.scan_zigzag {
+				it := try db.scan(nil, nil)
+				var parts []str
+				rec_it := (ok bool) void => {
+					if ok {
+						parts = append(parts, fmt.sprintf("%s=%d", str(it.key()), len(it.value())))
+					} else {
+						parts = append(parts, "END")
+					}
+				}
+				ok1 := it.seek([]u8(op.k1))
+				rec_it(ok1)
+				if ok1 {
+					ok2 := it.next()
+					rec_it(ok2)
+					if ok2 {
+						ok3 := it.prev()
+						rec_it(ok3)
+					}
+				}
+				ok4 := it.seek_lt([]u8(op.k1))
+				rec_it(ok4)
+				if ok4 {
+					ok5 := it.prev()
+					rec_it(ok5)
+					if ok5 {
+						ok6 := it.next()
+						rec_it(ok6)
+					}
+				}
+				ierr := it.err()
+				cerr := it.close()
+				if ierr != nil {
+					return ierr
+				}
+				if cerr != nil {
+					return cerr
+				}
+				out = append(out, "ZZ:" + strings.join(parts, ","))
+			} else if op.kind == MetaOpKind.flush {
+				try db.flush()
+			} else if op.kind == MetaOpKind.compact {
+				try db.compact_range(nil, nil)
+			} else if op.kind == MetaOpKind.compact_blobs {
+				try db.compact_blobs()
+			} else if op.kind == MetaOpKind.snap_open {
+				s := try db.snapshot()
+				snaps = append(snaps, s)
+			} else if op.kind == MetaOpKind.snap_get {
+				v, gerr := snaps[op.snap_id].get([]u8(op.k1))
+				if gerr != nil {
+					if !errors.is(gerr, err_not_found()) {
+						return gerr
+					}
+					out = append(out, fmt.sprintf("SG:%s=NF", op.k1))
+				} else {
+					out = append(out, fmt.sprintf("SG:%s=%d:%s", op.k1, len(v), str(v[:min_i64(len(v), 12)])))
+				}
+			} else if op.kind == MetaOpKind.snap_close {
+				snaps[op.snap_id].close()
+				snaps = slices.delete(snaps, op.snap_id, op.snap_id + 1)
+			} else if op.kind == MetaOpKind.tx_commit {
+				tx := try db.begin()
+				v, gerr := tx.get([]u8(op.k1))
+				if gerr != nil {
+					if !errors.is(gerr, err_not_found()) {
+						tx.rollback()
+						return gerr
+					}
+					out = append(out, fmt.sprintf("TXR:%s=NF", op.k1))
+				} else {
+					out = append(out, fmt.sprintf("TXR:%s=%d", op.k1, len(v)))
+				}
+				try tx.set([]u8(op.k1), op.val)
+				v2, gerr2 := tx.get([]u8(op.k1))
+				if gerr2 != nil {
+					tx.rollback()
+					return gerr2
+				}
+				out = append(out, fmt.sprintf("TXRYW:%s=%d", op.k1, len(v2)))
+				if op.k2 != op.k1 {
+					try tx.delete([]u8(op.k2))
+				}
+				try tx.commit()
+			} else if op.kind == MetaOpKind.tx_rollback {
+				tx := try db.begin()
+				try tx.set([]u8(op.k1), op.val)
+				v2, gerr2 := tx.get([]u8(op.k1))
+				if gerr2 != nil {
+					tx.rollback()
+					return gerr2
+				}
+				out = append(out, fmt.sprintf("TXRB:%s=%d", op.k1, len(v2)))
+				tx.rollback()
+			} else if op.kind == MetaOpKind.reopen {
+				if !use_bg {
+					try db.verify()
+					try db.close()
+					ndb := try open(dir, opts)
+					db = ndb
+				}
+			}
+		}
+
+		try db.verify()
+		return db.close()
+	}
+
+	if use_bg {
+		err := task.scope((s task.Scope) error => {
+			db := try open(dir, opts)
+			db.start_background(s)
+			return run_body(db)
+		})
+		t.equal(err, nil, fmt.sprintf("metamorphic config %s", name))
+	} else {
+		db, oerr := open(dir, opts)
+		t.equal(oerr, nil, fmt.sprintf("open %s", name))
+		t.equal(run_body(db), nil, fmt.sprintf("metamorphic config %s", name))
+	}
+
+	t.equal(ffs.open_reads.load(), 0, fmt.sprintf("%s: zero leaked read FDs", name))
+	t.equal(ffs.open_writes.load(), 0, fmt.sprintf("%s: zero leaked write FDs", name))
+	t.equal(ffs.open_locks.load(), 0, fmt.sprintf("%s: zero leaked locks", name))
+	t.equal(global_live_mmaps.load(), mmaps_before, fmt.sprintf("%s: zero leaked mmaps", name))
+	return out
+}
+
+type MetaConfig struct {
+	name   str
+	opts   Options
+	use_bg bool
+}
+
+fn test_metamorphic_equivalence_across_configs(t *testing.T) void {
+	ops := generate_metamorphic_trace(0x4d4554415f303031, 450)
+	expected := run_metamorphic_oracle(ops)
+
+	configs := []MetaConfig{
+		MetaConfig{
+			name: "hybrid_2lvl_zstd",
+			opts: Options{
+				memtable_size: 4096,
+				block_size: 256,
+				index_block_size: 256,
+				cache_size: 64 * 1024,
+				bloom_bits: 10,
+				filter_policy: FilterPolicy.hybrid,
+				blob_threshold: 128,
+				blob_gc_ratio: 0.4,
+				compression: Compression.zstd,
+				target_file_size: 4096,
+				base_level_bytes: 8192,
+			},
+		},
+		MetaConfig{
+			name: "tiny_cache_eviction",
+			opts: Options{
+				memtable_size: 2048,
+				block_size: 256,
+				index_block_size: 256,
+				cache_size: 16 * 1024,
+				bloom_bits: 10,
+				filter_policy: FilterPolicy.blocked_bloom,
+				blob_threshold: 64,
+				blob_gc_ratio: 0.25,
+				compression: Compression.none,
+				target_file_size: 2048,
+				base_level_bytes: 4096,
+			},
+		},
+		MetaConfig{
+			name: "ribbon_inline_only",
+			opts: Options{
+				memtable_size: 4096,
+				block_size: 512,
+				cache_size: 32 * 1024,
+				bloom_bits: 10,
+				filter_policy: FilterPolicy.ribbon,
+				disable_blobs: true,
+				compression: Compression.zstd,
+				target_file_size: 4096,
+				base_level_bytes: 8192,
+			},
+		},
+		MetaConfig{
+			name: "no_filters_no_comp",
+			opts: Options{
+				memtable_size: 8192,
+				block_size: 512,
+				cache_size: 64 * 1024,
+				filter_policy: FilterPolicy.none,
+				disable_blobs: true,
+				compression: Compression.none,
+				target_file_size: 8192,
+				base_level_bytes: 16384,
+			},
+		},
+		MetaConfig{
+			name: "large_mem_manual_blob_gc",
+			opts: Options{
+				memtable_size: 1024 * 1024,
+				block_size: 4096,
+				cache_size: 1024 * 1024,
+				bloom_bits: 10,
+				filter_policy: FilterPolicy.hybrid,
+				blob_threshold: 64,
+				disable_blob_gc: true,
+				compression: Compression.zstd,
+			},
+		},
+		MetaConfig{
+			name: "aggressive_blob_gc_ribbon",
+			opts: Options{
+				memtable_size: 2048,
+				block_size: 256,
+				index_block_size: 256,
+				cache_size: 8192,
+				bloom_bits: 10,
+				filter_policy: FilterPolicy.ribbon,
+				blob_threshold: 32,
+				blob_gc_ratio: 0.1,
+				compression: Compression.zstd,
+				target_file_size: 2048,
+				base_level_bytes: 4096,
+			},
+		},
+		MetaConfig{
+			name: "tiny_target_files_deep_levels",
+			opts: Options{
+				memtable_size: 2048,
+				block_size: 256,
+				index_block_size: 256,
+				cache_size: 32 * 1024,
+				bloom_bits: 10,
+				filter_policy: FilterPolicy.hybrid,
+				blob_threshold: 128,
+				blob_gc_ratio: 0.5,
+				compression: Compression.zstd,
+				target_file_size: 1024,
+				base_level_bytes: 2048,
+			},
+		},
+		MetaConfig{
+			name: "background_workers",
+			opts: Options{
+				memtable_size: 2048,
+				block_size: 256,
+				index_block_size: 256,
+				cache_size: 32 * 1024,
+				bloom_bits: 10,
+				filter_policy: FilterPolicy.hybrid,
+				blob_threshold: 96,
+				blob_gc_ratio: 0.3,
+				compression: Compression.zstd,
+				target_file_size: 2048,
+				base_level_bytes: 4096,
+			},
+			use_bg: true,
+		},
+	}
+
+	for _, cfg := range configs {
+		got := run_metamorphic_db(t, cfg.name, cfg.opts, cfg.use_bg, ops)
+		t.equal(len(got), len(expected), fmt.sprintf("%s output length", cfg.name))
+		for i := 0; i < len(expected) && i < len(got); i++ {
+			if got[i] != expected[i] {
+				t.assert(false, fmt.sprintf("metamorphic mismatch in config %s at output #%d: got [%s], want [%s]", cfg.name, i, got[i], expected[i]))
+				break
+			}
+		}
+	}
+}

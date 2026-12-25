@@ -2,6 +2,7 @@ import (
 	"atomic"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"iter"
 	"path/filepath"
@@ -728,6 +729,7 @@ fn (db *DB) commit_single_direct(kind KeyKind, key []u8, val []u8, sync bool) er
 	active.put_internal(key, seq, kind, val)
 	db.next_seq = seq + 1
 
+	db.tx_mu.lock()
 	if db.active_txs.load() > 0 {
 		rec := CommitRecord{commit_seq: seq}
 		if kind == KeyKind.range_delete {
@@ -735,13 +737,10 @@ fn (db *DB) commit_single_direct(kind KeyKind, key []u8, val []u8, sync bool) er
 		} else {
 			rec.keys = [][]u8{clone_bytes(key)}
 		}
-		db.tx_mu.lock()
-		if db.active_txs.load() > 0 {
-			db.commit_log = append(db.commit_log, rec)
-		}
-		db.tx_mu.unlock()
+		db.commit_log = append(db.commit_log, rec)
 	}
 	db.visible_seq.store(seq)
+	db.tx_mu.unlock()
 
 	if active.approx_size() >= db.opts.memtable_size {
 		if rerr := db.rotate_memtable(); rerr != nil {
@@ -949,14 +948,16 @@ fn (db *DB) commit_group(group []*WriteReq) void {
 
 	last_seq := base_seq + u64(count) - 1
 	db.next_seq = last_seq + 1
-	if len(pending_records) > 0 {
-		db.tx_mu.lock()
-		if db.active_txs.load() > 0 {
+	db.tx_mu.lock()
+	if db.active_txs.load() > 0 {
+		if len(pending_records) > 0 {
 			db.commit_log = append(db.commit_log, ...pending_records)
+		} else {
+			db.commit_log = append(db.commit_log, extract_commit_record(raw, last_seq))
 		}
-		db.tx_mu.unlock()
 	}
 	db.visible_seq.store(last_seq)
+	db.tx_mu.unlock()
 
 	// Rotate memtable if full after this batch.
 	if active.approx_size() >= db.opts.memtable_size {
@@ -1096,14 +1097,27 @@ pub fn (db *DB) flush() error {
 		notify: task.channel<i32>(1),
 	}
 	db.write_mu.lock()
+	queued := false
 	for db.write_leader_active {
-		db.write_queue = append(db.write_queue, req)
+		if !queued {
+			db.write_queue = append(db.write_queue, req)
+			queued = true
+		}
 		db.write_mu.unlock()
 		_, _ = req.notify.recv()
 		db.write_mu.lock()
 		if req.finished {
-			// If drained by another leader, re-check loop.
+			// Another write leader drained req from write_queue; re-check loop.
 			req.finished = false
+			queued = false
+		}
+	}
+	if queued {
+		for i, q := range db.write_queue {
+			if q == req {
+				db.write_queue = slices.delete(db.write_queue, i, i + 1)
+				break
+			}
 		}
 	}
 	db.write_leader_active = true
@@ -1113,7 +1127,7 @@ pub fn (db *DB) flush() error {
 
 	db.write_mu.lock()
 	db.write_leader_active = false
-	if len(db.write_queue) > 0 {
+	if len(db.write_queue) > 0 && db.write_queue[0].notify != nil {
 		_, _ = db.write_queue[0].notify.try_send(1)
 	}
 	db.write_mu.unlock()
@@ -1121,13 +1135,22 @@ pub fn (db *DB) flush() error {
 	if err != nil {
 		return err
 	}
-	// Drain all immutable memtables.
+	// Drain all immutable memtables (yielding if background flush_worker is active).
 	for {
 		db.mu.lock()
+		if db.closed {
+			db.mu.unlock()
+			return err_closed()
+		}
 		empty := len(db.imms) == 0
+		busy := db.flushing
 		db.mu.unlock()
 		if empty {
 			return nil
+		}
+		if busy {
+			_ = task.sleep(time.Duration{ns: time.millisecond})
+			continue
 		}
 		try db.flush_one_imm()
 	}
@@ -1160,18 +1183,9 @@ fn (db *DB) flush_one_imm() error {
 	db.mu.lock()
 	db.flushing = false
 	if err == nil {
-		// Remove imm from front of queue without retaining its pointer in the backing array.
-		if len(db.imms) > 0 && db.imms[0] == imm {
-			n := len(db.imms)
-			for i := 1; i < n; i++ {
-				db.imms[i - 1] = db.imms[i]
-			}
-			db.imms[n - 1] = nil
-			db.imms = db.imms[:n - 1]
-		}
 		next_log_num := db.mem.log_num
-		if len(db.imms) > 0 {
-			next_log_num = db.imms[0].log_num
+		if len(db.imms) > 1 && db.imms[0] == imm {
+			next_log_num = db.imms[1].log_num
 		}
 		flushed_seq := imm.max_seq.load()
 		if flushed_seq < db.vset.last_seq {
@@ -1191,6 +1205,16 @@ fn (db *DB) flush_one_imm() error {
 		}
 		err = db.vset.log_and_apply(&edit)
 		if err == nil {
+			// Pop imm only after MANIFEST commit succeeds so failed flushes keep imm queued
+			// and never leak its refcount/off-heap slabs.
+			if len(db.imms) > 0 && db.imms[0] == imm {
+				n := len(db.imms)
+				for i := 1; i < n; i++ {
+					db.imms[i - 1] = db.imms[i]
+				}
+				db.imms[n - 1] = nil
+				db.imms = db.imms[:n - 1]
+			}
 			db.flushes_done++
 			obsolete_wal = imm.log_num
 			new_log_num = db.vset.log_num
@@ -2022,4 +2046,178 @@ pub fn (db *DB) checkpoint(dest_dir str) error {
 
 	try write_file_atomic_fs(db.fs, dest_dir, "CURRENT", []u8(manifest_basename(1) + "\n"))
 	return db.fs.sync_dir(dest_dir)
+}
+
+// Performs an online structural and checksum verification of the live database
+// version without blocking concurrent readers or writers. Reads every SST and
+// blob directly from storage (bypassing the block cache) and checks:
+//   - L0 sublevel and L1..L6 key-bound ordering and non-overlap invariants
+//   - SST block CRC-32Cs, strict internal key ordering, and key-bound containment
+//   - Bloom/Ribbon filter zero-false-negative invariant for every point key
+//   - Blob handle resolution, blob file footer/record CRC-32Cs, and ref accounting
+pub fn (db *DB) verify() error {
+	db.mu.lock()
+	if db.closed {
+		db.mu.unlock()
+		return err_closed()
+	}
+	ver := db.vset.current
+	ver.ref()
+	db.mu.unlock()
+
+	defer db.release_read_state(ver, nil)
+
+	// 1. Check L0 sublevel non-overlap and sorted order.
+	for s, sub := range ver.l0_sublevels {
+		for i := 1; i < len(sub); i++ {
+			if !file_before(sub[i - 1], sub[i]) {
+				return errors.new(fmt.sprintf("tampdb verify: overlapping L0 sublevel %d files %d and %d", s, sub[i - 1].file_num, sub[i].file_num))
+			}
+		}
+	}
+
+	// 2. Check L1..L6 non-overlap and sorted order.
+	for lvl := 1; lvl < num_levels; lvl++ {
+		files := ver.levels[lvl]
+		for i := 1; i < len(files); i++ {
+			if !file_before(files[i - 1], files[i]) {
+				return errors.new(fmt.sprintf("tampdb verify: overlapping L%d files %d and %d", lvl, files[i - 1].file_num, files[i].file_num))
+			}
+		}
+	}
+
+	// 3. Open and validate every tracked blob file directly from FS.
+	blob_readers := make(map[u64]*BlobReader)
+	close_blob_readers := () void => {
+		for _, br := range blob_readers {
+			_ = br.close()
+		}
+	}
+	defer close_blob_readers()
+
+	live_blobs := ver.live_blob_set()
+	for bnum, bm := range ver.blobs {
+		if bm.value_bytes < 0 || bm.discarded_bytes < 0 || bm.discarded_bytes > bm.value_bytes {
+			return errors.new(fmt.sprintf("tampdb verify: invalid blob %d counters", bnum))
+		}
+		if !live_blobs[bnum] {
+			return errors.new(fmt.sprintf("tampdb verify: unreferenced blob %d still in Version.blobs", bnum))
+		}
+		rf := try db.fs.open(blob_filename(db.dir, bnum))
+		br, err := open_blob(bnum, rf)
+		if err != nil {
+			_ = rf.close()
+			return err
+		}
+		blob_readers[bnum] = br
+		if br.file_size != bm.file_size {
+			return errors.new(fmt.sprintf("tampdb verify: blob %d size mismatch", bnum))
+		}
+	}
+
+	// 4. Verify every SST across all levels (bypassing block cache to validate all CRCs).
+	for lvl := 0; lvl < num_levels; lvl++ {
+		for _, f := range ver.levels[lvl] {
+			rf := try db.fs.open(sst_filename(db.dir, f.file_num))
+			tr, oerr := open_table(f.file_num, rf, nil)
+			if oerr != nil {
+				_ = rf.close()
+				return oerr
+			}
+			if tr.file_size != f.file_size {
+				_ = tr.close()
+				return errors.new(fmt.sprintf("tampdb verify: sst %d size mismatch", f.file_num))
+			}
+
+			ref_set := make(map[u64]bool)
+			for _, bnum := range f.blob_refs {
+				ref_set[bnum] = true
+			}
+
+			it, it_err := tr.new_iter()
+			if it_err != nil {
+				_ = tr.close()
+				return it_err
+			}
+			var prev_key []u8
+			has_prev := false
+			for ok := it.first(); ok; ok = it.next() {
+				rk := it.key()
+				ik, dec := decode_internal_key(rk)
+				if !dec {
+					_ = it.close()
+					_ = tr.close()
+					return err_corrupt()
+				}
+				if has_prev && compare_internal_raw(prev_key, rk) >= 0 {
+					_ = it.close()
+					_ = tr.close()
+					return errors.new(fmt.sprintf("tampdb verify: out-of-order key in sst %d", f.file_num))
+				}
+				prev_key = append(prev_key[:0], ...rk)
+				has_prev = true
+
+				if !f.contains_user_key(ik.user_key) {
+					_ = it.close()
+					_ = tr.close()
+					return errors.new(fmt.sprintf("tampdb verify: key outside file bounds in sst %d", f.file_num))
+				}
+				if !bloom_may_contain(tr.filter, ik.user_key) {
+					_ = it.close()
+					_ = tr.close()
+					return errors.new(fmt.sprintf("tampdb verify: filter false negative in sst %d", f.file_num))
+				}
+				if ik.kind == KeyKind.put_blob {
+					bh, bok := decode_blob_handle(it.value())
+					if !bok {
+						_ = it.close()
+						_ = tr.close()
+						return err_corrupt()
+					}
+					if !ref_set[bh.file_num] {
+						_ = it.close()
+						_ = tr.close()
+						return errors.new(fmt.sprintf("tampdb verify: sst %d missing blob_ref %d", f.file_num, bh.file_num))
+					}
+					br, ok_br := blob_readers[bh.file_num]
+					if !ok_br {
+						_ = it.close()
+						_ = tr.close()
+						return errors.new(fmt.sprintf("tampdb verify: sst %d points to missing blob %d", f.file_num, bh.file_num))
+					}
+					bval, berr := br.read(bh)
+					if berr != nil {
+						_ = it.close()
+						_ = tr.close()
+						return berr
+					}
+					if i64(bh.value_size) != len(bval) {
+						_ = it.close()
+						_ = tr.close()
+						return err_corrupt()
+					}
+				}
+			}
+			ierr := it.err()
+			_ = it.close()
+			if ierr != nil {
+				_ = tr.close()
+				return ierr
+			}
+
+			// Verify range tombstones within this SST.
+			for _, rt := range tr.rangedels {
+				if bytes.compare(rt.start, rt.end) >= 0 {
+					_ = tr.close()
+					return errors.new(fmt.sprintf("tampdb verify: invalid rangedel in sst %d", f.file_num))
+				}
+				if !f.contains_user_key(rt.start) {
+					_ = tr.close()
+					return errors.new(fmt.sprintf("tampdb verify: rangedel start outside sst %d bounds", f.file_num))
+				}
+			}
+			_ = tr.close()
+		}
+	}
+	return nil
 }

@@ -956,6 +956,7 @@ fn (vs *VersionSet) recover(create_if_missing bool) (bool, error) {
 
 	lr := try new_log_reader(rf, false)
 	v := vs.current
+	records_read := 0
 	for {
 		rec, err := lr.next()
 		if err != nil {
@@ -965,6 +966,7 @@ fn (vs *VersionSet) recover(create_if_missing bool) (bool, error) {
 			return false, err
 		}
 		edit := try decode_version_edit(rec)
+		records_read++
 		v = vs.apply_to_version(v, &edit)
 		if edit.has_log_num && edit.log_num > vs.log_num {
 			vs.log_num = edit.log_num
@@ -987,6 +989,11 @@ fn (vs *VersionSet) recover(create_if_missing bool) (bool, error) {
 		}
 	}
 
+	if records_read == 0 {
+		// Every valid MANIFEST starts with a durably synced snapshot record before
+		// CURRENT is swapped; zero readable records indicates MANIFEST corruption.
+		return false, err_corrupt()
+	}
 	if mnum >= vs.next_file_num {
 		vs.next_file_num = mnum + 1
 	}

@@ -29,18 +29,26 @@ fn round_up_page(n i64) u64 {
 	return (u + os_page_size - 1) & (0 - os_page_size)
 }
 
+// Global off-heap mapping counters for leak detection and diagnostics.
+var global_live_mmaps atomic.I64
+var global_live_mmap_bytes atomic.I64
+
 fn os_mmap_anon(n i64) (u64, u64) {
 	sz := round_up_page(n)
 	r := sys.syscall6(sys.sys_mmap, 0, sz, mmap_prot_rw, mmap_priv_anon, mmap_no_fd, 0)
 	if r < 0 && r >= -4095 {
 		return 0, 0
 	}
+	_ = global_live_mmaps.add(1)
+	_ = global_live_mmap_bytes.add(i64(sz))
 	return u64(r), sz
 }
 
 fn os_munmap_anon(addr u64, sz u64) void {
 	if addr != 0 && sz != 0 {
 		_ = sys.syscall3(sys.sys_munmap, addr, sz, 0)
+		_ = global_live_mmaps.add(-1)
+		_ = global_live_mmap_bytes.add(-i64(sz))
 	}
 }
 
