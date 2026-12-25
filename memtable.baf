@@ -7,9 +7,9 @@ import (
 
 // Arena-backed single-writer, lock-free multi-reader skiplist memtable.
 //
-// Nodes live inside immutable byte slabs (pointer-free `[]u8`), linked by
-// packed u64 handles `(slab_idx + 1) << 32 | offset`, so a large memtable
-// creates almost zero GC scan work.
+// Nodes live inside off-heap (mmap-backed) byte slabs linked by packed u64
+// handles `(slab_idx + 1) << 32 | offset`, keeping large memtables completely
+// out of the GC heap and returning their OS pages deterministically on unref().
 
 const skiplist_max_height i64 = 12
 const arena_max_slabs i64 = 1024
@@ -27,7 +27,9 @@ const arena_max_slab_size i64 = 262144 // 256 KiB
 const node_header_size i64 = 16
 
 type ArenaSlab struct {
-	data []u8
+	data      []u8
+	addr      u64
+	mapped_sz u64
 }
 
 type RangeDelSnapshot struct {
@@ -73,7 +75,25 @@ fn (m *MemTable) ref() void {
 }
 
 fn (m *MemTable) unref() bool {
-	return m.refs.add(-1) == 0
+	if m.refs.add(-1) == 0 {
+		m.free_slabs()
+		return true
+	}
+	return false
+}
+
+fn (m *MemTable) free_slabs() void {
+	for i := 0; i <= m.cur_slab; i++ {
+		slab := m.slabs[i].load()
+		if slab != nil {
+			os_munmap_anon(slab.addr, slab.mapped_sz)
+			slab.addr = 0
+			slab.mapped_sz = 0
+			slab.data = nil
+			m.slabs[i].store(nil)
+		}
+	}
+	m.cur_slab = -1
 }
 
 fn (m *MemTable) approx_size() i64 {
@@ -117,7 +137,15 @@ fn (m *MemTable) alloc_bytes(size i64) (i64, i64) {
 	if cap_sz < need {
 		cap_sz = need
 	}
-	slab := &ArenaSlab{data: make([]u8, cap_sz)}
+	addr, mapped := os_mmap_anon(cap_sz)
+	if addr == 0 {
+		panic("tampdb: mmap failed for memtable arena slab")
+	}
+	slab := &ArenaSlab{
+		data: unsafe.slice_from<u8>(addr, i64(mapped)),
+		addr: addr,
+		mapped_sz: mapped,
+	}
 	m.slabs[idx].store(slab)
 	m.cur_slab = idx
 	m.cur_off = need

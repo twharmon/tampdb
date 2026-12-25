@@ -305,8 +305,11 @@ pub fn open(dir str, opts Options) (*DB, error) {
 		last_seq: vset.last_seq,
 	}
 	if err := vset.log_and_apply(&init_edit); err != nil {
+		_ = db.mem.unref()
+		db.mem = nil
 		_ = db.wal.close()
 		_ = vset.close()
+		bc.close()
 		tc.close()
 		cache.close()
 		_ = lock.unlock()
@@ -437,13 +440,28 @@ pub fn (db *DB) close() error {
 	}
 	db.write_mu.unlock()
 
+	var close_mem *MemTable
+	var close_imms []*MemTable
 	db.mu.lock()
+	close_mem = db.mem
+	db.mem = nil
+	close_imms = db.imms
+	db.imms = nil
 	if db.vset != nil {
 		if err := db.vset.close(); err != nil && first_err == nil {
 			first_err = err
 		}
 	}
 	db.mu.unlock()
+
+	if close_mem != nil {
+		_ = close_mem.unref()
+	}
+	for _, m := range close_imms {
+		if m != nil {
+			_ = m.unref()
+		}
+	}
 
 	if db.bc != nil {
 		db.bc.close()
@@ -487,10 +505,15 @@ fn (db *DB) recover_wals() error {
 		if wnum >= db.vset.next_file_num {
 			db.vset.next_file_num = wnum + 1
 		}
-		rf := try db.fs.open(wal_filename(db.dir, wnum))
+		rf, oerr := db.fs.open(wal_filename(db.dir, wnum))
+		if oerr != nil {
+			_ = rec_mem.unref()
+			return oerr
+		}
 		lr, err := new_log_reader(rf, db.opts.strict_recovery)
 		if err != nil {
 			_ = rf.close()
+			_ = rec_mem.unref()
 			return err
 		}
 		for {
@@ -500,6 +523,7 @@ fn (db *DB) recover_wals() error {
 					break
 				}
 				_ = rf.close()
+				_ = rec_mem.unref()
 				return rerr
 			}
 			_, _, derr := decode_batch(rec, (seq u64, kind KeyKind, k []u8, v []u8) error => {
@@ -516,14 +540,17 @@ fn (db *DB) recover_wals() error {
 				if !db.opts.strict_recovery {
 					break
 				}
+				_ = rec_mem.unref()
 				return derr
 			}
 
 			if rec_mem.approx_size() >= db.opts.memtable_size {
 				if err := db.flush_memtable_direct(rec_mem, max_seq, wnum); err != nil {
 					_ = rf.close()
+					_ = rec_mem.unref()
 					return err
 				}
+				_ = rec_mem.unref()
 				rec_mem = new_memtable(wnum)
 			}
 		}
@@ -531,7 +558,13 @@ fn (db *DB) recover_wals() error {
 	}
 
 	if rec_mem.count() > 0 {
-		try db.flush_memtable_direct(rec_mem, max_seq, wal_nums[len(wal_nums) - 1])
+		ferr := db.flush_memtable_direct(rec_mem, max_seq, wal_nums[len(wal_nums) - 1])
+		_ = rec_mem.unref()
+		if ferr != nil {
+			return ferr
+		}
+	} else {
+		_ = rec_mem.unref()
 	}
 	if max_seq > db.vset.last_seq {
 		db.vset.last_seq = max_seq
@@ -1097,9 +1130,14 @@ fn (db *DB) flush_one_imm() error {
 	db.mu.lock()
 	db.flushing = false
 	if err == nil {
-		// Remove imm from front of queue.
+		// Remove imm from front of queue without retaining its pointer in the backing array.
 		if len(db.imms) > 0 && db.imms[0] == imm {
-			db.imms = db.imms[1:]
+			n := len(db.imms)
+			for i := 1; i < n; i++ {
+				db.imms[i - 1] = db.imms[i]
+			}
+			db.imms[n - 1] = nil
+			db.imms = db.imms[:n - 1]
 		}
 		next_log_num := db.mem.log_num
 		if len(db.imms) > 0 {
@@ -1712,6 +1750,10 @@ fn (db *DB) new_iterator_with_overlay(
 
 	var top_iter InternalIter
 	if overlay != nil && overlay.count() > 0 {
+		// Pin overlay memtable so its off-heap slabs remain valid even if the
+		// caller commits or rolls back the Tx before closing this Iterator.
+		overlay.ref()
+		mems = append(mems, overlay)
 		// Filter DB snapshot entries to seq <= db_read_seq so overlay writes
 		// (at db_read_seq + 1 .. effective_read_seq) cleanly shadow them.
 		db_filtered := new_snapshot_filter_iter(base_iter, db_read_seq)

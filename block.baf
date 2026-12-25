@@ -655,3 +655,261 @@ fn (it *BlockIter) close() error {
 	it.data = nil
 	return it.iter_err
 }
+
+fn parse_block_restarts(data []u8) (i64, i64, bool) {
+	if len(data) < 4 {
+		return 0, 0, false
+	}
+	num_restarts := i64(binary.little_endian().u32(data[len(data) - 4:]))
+	restarts_offset := len(data) - 4 - num_restarts * 4
+	if num_restarts <= 0 || restarts_offset < 0 {
+		return 0, 0, false
+	}
+	return restarts_offset, num_restarts, true
+}
+
+fn peek_block_restart_key(data []u8, limit i64, off i64) ([]u8, bool) {
+	if off < 0 || off >= limit {
+		return nil, false
+	}
+	pos := off
+	shared, n1 := fast_uvarint(data, pos, limit)
+	if n1 <= 0 || shared != 0 {
+		return nil, false
+	}
+	pos += n1
+	non_shared, n2 := fast_uvarint(data, pos, limit)
+	if n2 <= 0 {
+		return nil, false
+	}
+	pos += n2
+	_, n3 := fast_uvarint(data, pos, limit)
+	if n3 <= 0 {
+		return nil, false
+	}
+	pos += n3
+	if pos + i64(non_shared) > limit {
+		return nil, false
+	}
+	return data[pos:pos + i64(non_shared)], true
+}
+
+fn find_restart_for_parts(data []u8, restarts_offset i64, num_restarts i64, user_key []u8, trailer u64) (i64, bool) {
+	left := 0
+	right := num_restarts - 1
+	for left < right {
+		mid := (left + right + 1) / 2
+		off := i64(binary.little_endian().u32(data[restarts_offset + mid * 4:]))
+		k, ok := peek_block_restart_key(data, restarts_offset, off)
+		if !ok {
+			return 0, false
+		}
+		if compare_internal_parts(k, user_key, trailer) < 0 {
+			left = mid
+		} else {
+			right = mid - 1
+		}
+	}
+	return i64(binary.little_endian().u32(data[restarts_offset + left * 4:])), true
+}
+
+// Zero-allocation index-block lookup for the first entry with key >= (user_key, trailer).
+fn block_lookup_handle(data []u8, user_key []u8, trailer u64) (BlockHandle, bool, error) {
+	limit, num_restarts, ok := parse_block_restarts(data)
+	if !ok {
+		return BlockHandle{}, false, err_corrupt()
+	}
+	if limit == 0 {
+		return BlockHandle{}, false, nil
+	}
+	off, rok := find_restart_for_parts(data, limit, num_restarts, user_key, trailer)
+	if !rok {
+		return BlockHandle{}, false, err_corrupt()
+	}
+
+	var inline_key [128]u8
+	var heap_key []u8
+	klen := 0
+	using_heap := false
+
+	for off < limit {
+		pos := off
+		shared, n1 := fast_uvarint(data, pos, limit)
+		if n1 <= 0 {
+			return BlockHandle{}, false, err_corrupt()
+		}
+		pos += n1
+		non_shared, n2 := fast_uvarint(data, pos, limit)
+		if n2 <= 0 {
+			return BlockHandle{}, false, err_corrupt()
+		}
+		pos += n2
+		vlen, n3 := fast_uvarint(data, pos, limit)
+		if n3 <= 0 {
+			return BlockHandle{}, false, err_corrupt()
+		}
+		pos += n3
+
+		sh := i64(shared)
+		nsh := i64(non_shared)
+		vl := i64(vlen)
+		if sh > klen || pos + nsh + vl > limit {
+			return BlockHandle{}, false, err_corrupt()
+		}
+		new_klen := sh + nsh
+		var cmp i64 = 0
+		if !using_heap && new_klen <= 128 {
+			_ = copy(inline_key[sh:new_klen], data[pos:pos + nsh])
+			cmp = compare_internal_parts(inline_key[:new_klen], user_key, trailer)
+		} else {
+			if !using_heap {
+				heap_key = make([]u8, 0, new_klen + 64)
+				heap_key = append(heap_key, ...inline_key[:sh])
+				using_heap = true
+			} else {
+				heap_key = heap_key[:sh]
+			}
+			heap_key = append(heap_key, ...data[pos:pos + nsh])
+			cmp = compare_internal_parts(heap_key, user_key, trailer)
+		}
+		klen = new_klen
+		pos += nsh
+		val := data[pos:pos + vl]
+		off = pos + vl
+
+		if cmp >= 0 {
+			h, _, dec := decode_block_handle(val)
+			if !dec {
+				return BlockHandle{}, false, err_corrupt()
+			}
+			return h, true, nil
+		}
+	}
+	return BlockHandle{}, false, nil
+}
+
+// Zero-allocation data-block point lookup for user_key at read_seq.
+fn block_get_point(
+	data []u8,
+	user_key []u8,
+	read_seq u64,
+	rd_seq u64,
+	copy_val bool,
+	dst []u8,
+) (LookupStatus, []u8, u64, error) {
+	limit, num_restarts, ok := parse_block_restarts(data)
+	if !ok {
+		return LookupStatus.not_found, nil, 0, err_corrupt()
+	}
+	if limit == 0 {
+		if rd_seq > 0 {
+			return LookupStatus.deleted, nil, rd_seq, nil
+		}
+		return LookupStatus.not_found, nil, 0, nil
+	}
+	trailer := make_trailer(read_seq, KeyKind.max_kind)
+	off, rok := find_restart_for_parts(data, limit, num_restarts, user_key, trailer)
+	if !rok {
+		return LookupStatus.not_found, nil, 0, err_corrupt()
+	}
+
+	var inline_key [128]u8
+	var heap_key []u8
+	klen := 0
+	using_heap := false
+
+	for off < limit {
+		pos := off
+		shared, n1 := fast_uvarint(data, pos, limit)
+		if n1 <= 0 {
+			return LookupStatus.not_found, nil, 0, err_corrupt()
+		}
+		pos += n1
+		non_shared, n2 := fast_uvarint(data, pos, limit)
+		if n2 <= 0 {
+			return LookupStatus.not_found, nil, 0, err_corrupt()
+		}
+		pos += n2
+		vlen, n3 := fast_uvarint(data, pos, limit)
+		if n3 <= 0 {
+			return LookupStatus.not_found, nil, 0, err_corrupt()
+		}
+		pos += n3
+
+		sh := i64(shared)
+		nsh := i64(non_shared)
+		vl := i64(vlen)
+		if sh > klen || pos + nsh + vl > limit {
+			return LookupStatus.not_found, nil, 0, err_corrupt()
+		}
+		new_klen := sh + nsh
+		var cmp i64 = 0
+		if !using_heap && new_klen <= 128 {
+			_ = copy(inline_key[sh:new_klen], data[pos:pos + nsh])
+			cmp = compare_internal_parts(inline_key[:new_klen], user_key, trailer)
+		} else {
+			if !using_heap {
+				heap_key = make([]u8, 0, new_klen + 64)
+				heap_key = append(heap_key, ...inline_key[:sh])
+				using_heap = true
+			} else {
+				heap_key = heap_key[:sh]
+			}
+			heap_key = append(heap_key, ...data[pos:pos + nsh])
+			cmp = compare_internal_parts(heap_key, user_key, trailer)
+		}
+		klen = new_klen
+		pos += nsh
+		val := data[pos:pos + vl]
+		off = pos + vl
+
+		if cmp >= 0 {
+			var match bool = false
+			var ik_seq u64 = 0
+			var ik_kind KeyKind = KeyKind.put
+			if new_klen >= internal_trailer_len {
+				ulen := new_klen - internal_trailer_len
+				var tr_u64 u64 = 0
+				if !using_heap {
+					match = bytes.equal(inline_key[:ulen], user_key)
+					tr_u64 = binary.little_endian().u64(inline_key[ulen:new_klen])
+				} else {
+					match = bytes.equal(heap_key[:ulen], user_key)
+					tr_u64 = binary.little_endian().u64(heap_key[ulen:new_klen])
+				}
+				k, kok := enum_from<KeyKind>(u8(tr_u64 & 0xff))
+				if !kok {
+					match = false
+				} else {
+					ik_seq = tr_u64 >> 8
+					ik_kind = k
+				}
+			}
+			if match {
+				if rd_seq > ik_seq {
+					return LookupStatus.deleted, nil, rd_seq, nil
+				}
+				if ik_kind == KeyKind.delete {
+					return LookupStatus.deleted, nil, ik_seq, nil
+				}
+				var out []u8
+				if copy_val {
+					if dst != nil {
+						out = append(dst[:0], ...val)
+					} else {
+						out = clone_bytes(val)
+					}
+				}
+				if ik_kind == KeyKind.put_blob {
+					return LookupStatus.found_blob, out, ik_seq, nil
+				}
+				return LookupStatus.found, out, ik_seq, nil
+			}
+			break
+		}
+	}
+	if rd_seq > 0 {
+		return LookupStatus.deleted, nil, rd_seq, nil
+	}
+	return LookupStatus.not_found, nil, 0, nil
+}

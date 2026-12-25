@@ -86,11 +86,17 @@ pub fn (db *DB) begin() (*Tx, error) {
 		snap: snap,
 		read_seq: snap.seq,
 		local_seq: snap.seq,
-		local_mem: new_memtable(0),
 		batch: new_batch(),
 		read_keys: make(map[str]bool),
 		sync: db.opts.sync_writes,
 	}, nil
+}
+
+fn (tx *Tx) ensure_local_mem() *MemTable {
+	if tx.local_mem == nil {
+		tx.local_mem = new_memtable(0)
+	}
+	return tx.local_mem
 }
 
 // Runs body inside a read-only snapshot and closes the snapshot automatically.
@@ -122,7 +128,7 @@ pub fn (tx *Tx) get(key []u8) ([]u8, error) {
 	tx.read_keys[str(key)] = true
 
 	// Check uncommitted local writes first.
-	if tx.local_mem.count() > 0 {
+	if tx.local_mem != nil && tx.local_mem.count() > 0 {
 		st, val, _ := tx.local_mem.get(key, tx.local_seq)
 		if st == LookupStatus.found {
 			return val, nil
@@ -140,7 +146,7 @@ pub fn (tx *Tx) get_into(key []u8, dst []u8) ([]u8, error) {
 		return nil, err_closed()
 	}
 	tx.read_keys[str(key)] = true
-	if tx.local_mem.count() > 0 {
+	if tx.local_mem != nil && tx.local_mem.count() > 0 {
 		st, val, _ := tx.local_mem.get_opts(key, tx.local_seq, true, dst)
 		if st == LookupStatus.found {
 			return val, nil
@@ -158,7 +164,7 @@ pub fn (tx *Tx) has(key []u8) (bool, error) {
 		return false, err_closed()
 	}
 	tx.read_keys[str(key)] = true
-	if tx.local_mem.count() > 0 {
+	if tx.local_mem != nil && tx.local_mem.count() > 0 {
 		st, _, _ := tx.local_mem.get_opts(key, tx.local_seq, false, nil)
 		if st == LookupStatus.found {
 			return true, nil
@@ -176,7 +182,7 @@ pub fn (tx *Tx) set(key []u8, val []u8) error {
 		return err_closed()
 	}
 	tx.local_seq++
-	tx.local_mem.put_internal(key, tx.local_seq, KeyKind.put, val)
+	tx.ensure_local_mem().put_internal(key, tx.local_seq, KeyKind.put, val)
 	tx.batch.set(key, val)
 	return nil
 }
@@ -187,7 +193,7 @@ pub fn (tx *Tx) delete(key []u8) error {
 		return err_closed()
 	}
 	tx.local_seq++
-	tx.local_mem.put_internal(key, tx.local_seq, KeyKind.delete, nil)
+	tx.ensure_local_mem().put_internal(key, tx.local_seq, KeyKind.delete, nil)
 	tx.batch.delete(key)
 	return nil
 }
@@ -201,7 +207,7 @@ pub fn (tx *Tx) delete_range(start []u8, end []u8) error {
 		return nil
 	}
 	tx.local_seq++
-	tx.local_mem.put_internal(start, tx.local_seq, KeyKind.range_delete, end)
+	tx.ensure_local_mem().put_internal(start, tx.local_seq, KeyKind.range_delete, end)
 	tx.batch.delete_range(start, end)
 	return nil
 }
@@ -279,6 +285,10 @@ fn (tx *Tx) release_tracking() void {
 	if tx.snap != nil {
 		tx.snap.close()
 		tx.snap = nil
+	}
+	if tx.local_mem != nil {
+		_ = tx.local_mem.unref()
+		tx.local_mem = nil
 	}
 	db := tx.db
 	if db != nil {

@@ -380,37 +380,37 @@ fn (tr *TableReader) open_data_block(h BlockHandle) (*BlockIter, error) {
 	return it, nil
 }
 
+fn (tr *TableReader) read_cached_block(h BlockHandle) ([]u8, *CacheHandle, error) {
+	if tr.cache != nil {
+		if ch := tr.cache.get(tr.file_num, h.offset); ch != nil {
+			return ch.bytes(), ch, nil
+		}
+	}
+	raw := try tr.read_raw_block(h)
+	if tr.cache != nil {
+		if ch := tr.cache.put(tr.file_num, h.offset, raw); ch != nil {
+			return ch.bytes(), ch, nil
+		}
+	}
+	return raw, nil, nil
+}
+
 fn (tr *TableReader) lookup_data_handle(user_key []u8, trailer u64) (BlockHandle, bool, error) {
-	var top_it BlockIter
-	try init_block_iter(&top_it, tr.index_bytes, nil, true, nil)
-	if !top_it.seek_parts(user_key, trailer) {
-		ierr := top_it.err()
-		_ = top_it.close()
-		return BlockHandle{}, false, ierr
-	}
-	h, _, dec := decode_block_handle(top_it.value())
-	_ = top_it.close()
-	if !dec {
-		return BlockHandle{}, false, err_corrupt()
-	}
-	if !tr.two_level_index {
-		return h, true, nil
+	h, found, err := block_lookup_handle(tr.index_bytes, user_key, trailer)
+	if err != nil || !found || !tr.two_level_index {
+		return h, found, err
 	}
 
 	// Second-level index partition block flows through the off-heap BlockCache.
-	var part_it BlockIter
-	try tr.open_data_block_into(&part_it, h, nil)
-	if !part_it.seek_parts(user_key, trailer) {
-		perr := part_it.err()
-		_ = part_it.close()
-		return BlockHandle{}, false, perr
+	part_data, ch, err2 := tr.read_cached_block(h)
+	if err2 != nil {
+		return BlockHandle{}, false, err2
 	}
-	dh, _, dec2 := decode_block_handle(part_it.value())
-	_ = part_it.close()
-	if !dec2 {
-		return BlockHandle{}, false, err_corrupt()
+	dh, found2, err3 := block_lookup_handle(part_data, user_key, trailer)
+	if ch != nil {
+		ch.release()
 	}
-	return dh, true, nil
+	return dh, found2, err3
 }
 
 // Point lookup for user_key at read_seq, checking Bloom/Ribbon filter, index
@@ -440,43 +440,15 @@ fn (tr *TableReader) get_opts(user_key []u8, read_seq u64, copy_val bool, dst []
 		return LookupStatus.not_found, nil, 0, nil
 	}
 
-	var data_it BlockIter
-	try tr.open_data_block_into(&data_it, h, nil)
-	if data_it.seek_parts(user_key, trailer) {
-		ik, ok := decode_internal_key(data_it.key())
-		if ok && bytes.equal(ik.user_key, user_key) {
-			if rd_seq > ik.seq {
-				_ = data_it.close()
-				return LookupStatus.deleted, nil, rd_seq, nil
-			}
-			if ik.kind == KeyKind.delete {
-				_ = data_it.close()
-				return LookupStatus.deleted, nil, ik.seq, nil
-			}
-			var val []u8
-			if copy_val {
-				if dst != nil {
-					val = append(dst[:0], ...data_it.value())
-				} else {
-					val = clone_bytes(data_it.value())
-				}
-			}
-			_ = data_it.close()
-			if ik.kind == KeyKind.put_blob {
-				return LookupStatus.found_blob, val, ik.seq, nil
-			}
-			return LookupStatus.found, val, ik.seq, nil
-		}
+	data, ch, err2 := tr.read_cached_block(h)
+	if err2 != nil {
+		return LookupStatus.not_found, nil, 0, err2
 	}
-	derr := data_it.err()
-	_ = data_it.close()
-	if derr != nil {
-		return LookupStatus.not_found, nil, 0, derr
+	st, val, seq, perr := block_get_point(data, user_key, read_seq, rd_seq, copy_val, dst)
+	if ch != nil {
+		ch.release()
 	}
-	if rd_seq > 0 {
-		return LookupStatus.deleted, nil, rd_seq, nil
-	}
-	return LookupStatus.not_found, nil, 0, nil
+	return st, val, seq, perr
 }
 
 fn (tr *TableReader) get(user_key []u8, read_seq u64) (LookupStatus, []u8, u64, error) {

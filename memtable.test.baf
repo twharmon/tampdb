@@ -6,6 +6,7 @@ import (
 
 fn test_memtable_put_get_mvcc_and_rangedel(t *testing.T) void {
 	m := new_memtable(1)
+	defer m.unref()
 	m.put_internal([]u8("apple"), 1, KeyKind.put, []u8("v1"))
 	m.put_internal([]u8("banana"), 2, KeyKind.put, []u8("v2"))
 	m.put_internal([]u8("apple"), 3, KeyKind.put, []u8("v3"))
@@ -48,6 +49,7 @@ fn test_memtable_put_get_mvcc_and_rangedel(t *testing.T) void {
 
 fn test_memtable_large_ordered_iteration(t *testing.T) void {
 	m := new_memtable(2)
+	defer m.unref()
 	n := 2000
 	// Insert in scrambled order to exercise slab growth and skiplist pointers.
 	for i := 0; i < n; i++ {
