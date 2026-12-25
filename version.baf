@@ -379,10 +379,16 @@ fn (v *Version) live_blob_set() map[u64]bool {
 	return live
 }
 
-fn (v *Version) fragmented_blobs() map[u64]bool {
-	out := make(map[u64]bool)
+fn (v *Version) fragmented_blobs(gc_ratio f64) map[u64]bool {
+	if gc_ratio <= 0.0 || len(v.blobs) == 0 {
+		return nil
+	}
+	var out map[u64]bool
 	for bnum, bm := range v.blobs {
-		if bm.is_fragmented() {
+		if bm.is_fragmented(gc_ratio) {
+			if out == nil {
+				out = make(map[u64]bool)
+			}
 			out[bnum] = true
 		}
 	}

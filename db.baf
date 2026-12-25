@@ -33,6 +33,11 @@ pub type Options struct {
 	pub blob_threshold   i64
 	// Disables value separation into blob files (keeps all values inline in SSTs).
 	pub disable_blobs    bool
+	// Garbage ratio in (0.0, 1.0] at which a blob file is automatically rewritten by GC.
+	// Default: 0.5 (reclaim once >= 50% of uncompressed value bytes are discarded).
+	pub blob_gc_ratio    f64
+	// Disables automatic garbage-ratio blob GC (manual compact_blobs() still works).
+	pub disable_blob_gc  bool
 	// Block compression for L2+ SSTs and blob files.
 	pub compression      Compression
 	// Target SST file size during compaction. Default: 16 MiB.
@@ -63,6 +68,7 @@ pub fn default_options() Options {
 		cache_size: 64 * 1024 * 1024,
 		bloom_bits: 10,
 		blob_threshold: 4096,
+		blob_gc_ratio: 0.5,
 		compression: Compression.zstd,
 		target_file_size: 16 * 1024 * 1024,
 		base_level_bytes: 64 * 1024 * 1024,
@@ -94,6 +100,9 @@ fn normalize_options(opts Options) Options {
 		opts.blob_threshold = 0
 	} else if opts.blob_threshold <= 0 {
 		opts.blob_threshold = 4096
+	}
+	if opts.blob_gc_ratio <= 0.0 || opts.blob_gc_ratio > 1.0 {
+		opts.blob_gc_ratio = 0.5
 	}
 	if opts.target_file_size <= 0 {
 		opts.target_file_size = 16 * 1024 * 1024
@@ -130,21 +139,30 @@ fn use_ribbon_for_level(opts Options, level i64) bool {
 	return false
 }
 
+fn blob_gc_ratio_for(opts Options) f64 {
+	if opts.disable_blobs || opts.disable_blob_gc {
+		return 0.0
+	}
+	return opts.blob_gc_ratio
+}
+
 // Point-in-time diagnostic metrics for a DB instance.
 pub type Stats struct {
-	pub level_files  [num_levels]i64
-	pub level_bytes  [num_levels]i64
-	pub l0_sublevels i64
-	pub mem_bytes    i64
-	pub imm_count    i64
-	pub cache_hits   i64
-	pub cache_misses i64
-	pub cache_bytes  i64
-	pub flushes      i64
-	pub compactions  i64
-	pub snapshots    i64
-	pub blob_files   i64
-	pub blob_bytes   i64
+	pub level_files          [num_levels]i64
+	pub level_bytes          [num_levels]i64
+	pub l0_sublevels         i64
+	pub mem_bytes            i64
+	pub imm_count            i64
+	pub cache_hits           i64
+	pub cache_misses         i64
+	pub cache_bytes          i64
+	pub flushes              i64
+	pub compactions          i64
+	pub snapshots            i64
+	pub blob_files           i64
+	pub blob_bytes           i64
+	pub blob_value_bytes     i64
+	pub blob_discarded_bytes i64
 }
 
 // Point-in-time MVCC snapshot. Must be closed when no longer needed.
@@ -390,7 +408,7 @@ fn (db *DB) compaction_worker() void {
 				db.mu.unlock()
 				return
 			}
-			c := pick_compaction(db.vset.current, db.opts.base_level_bytes)
+			c := pick_compaction(db.vset.current, db.opts.base_level_bytes, blob_gc_ratio_for(db.opts))
 			db.mu.unlock()
 			if c == nil {
 				break
@@ -968,17 +986,17 @@ fn (db *DB) make_room_for_write() error {
 
 		if !bg {
 			// Synchronous mode: flush and compact inline cleanly.
+			did_flush := false
 			if mem_full {
 				try db.rotate_memtable()
 				try db.flush_one_imm()
+				did_flush = true
 			} else if imm_count > 0 {
 				try db.flush_one_imm()
+				did_flush = true
 			}
-			db.mu.lock()
-			c := pick_compaction(db.vset.current, db.opts.base_level_bytes)
-			db.mu.unlock()
-			if c != nil {
-				try db.run_compaction_step(c)
+			if did_flush || l0_count >= l0_compaction_trigger {
+				try db.run_inline_compactions(16)
 			}
 			return nil
 		}
@@ -1048,12 +1066,24 @@ fn (db *DB) rotate_memtable() error {
 		db.signal_flush()
 	} else {
 		try db.flush_one_imm()
+		try db.run_inline_compactions(16)
+	}
+	return nil
+}
+
+fn (db *DB) run_inline_compactions(max_steps i64) error {
+	for step := 0; step < max_steps; step++ {
 		db.mu.lock()
-		c := pick_compaction(db.vset.current, db.opts.base_level_bytes)
-		db.mu.unlock()
-		if c != nil {
-			try db.run_compaction_step(c)
+		if db.closed || db.bg_running {
+			db.mu.unlock()
+			return nil
 		}
+		c := pick_compaction(db.vset.current, db.opts.base_level_bytes, blob_gc_ratio_for(db.opts))
+		db.mu.unlock()
+		if c == nil {
+			return nil
+		}
+		try db.run_compaction_step(c)
 	}
 	return nil
 }
@@ -1165,7 +1195,7 @@ fn (db *DB) flush_one_imm() error {
 			obsolete_wal = imm.log_num
 			new_log_num = db.vset.log_num
 			obsolete_ssts, obsolete_blobs = db.vset.take_unreferenced_obsolete_files()
-			need_compact = pick_compaction(db.vset.current, db.opts.base_level_bytes) != nil
+			need_compact = pick_compaction(db.vset.current, db.opts.base_level_bytes, blob_gc_ratio_for(db.opts)) != nil
 		}
 	}
 	bg := db.bg_running
@@ -1414,7 +1444,7 @@ pub fn (db *DB) compact_range(start []u8, end []u8) error {
 			}
 			c := pick_manual_compaction(db.vset.current, lvl, start, end)
 			if c != nil {
-				gc_blobs := db.vset.current.fragmented_blobs()
+				gc_blobs := db.vset.current.fragmented_blobs(db.opts.blob_gc_ratio)
 				if len(gc_blobs) > 0 {
 					c.gc_blobs = gc_blobs
 					if c.is_trivial && file_refs_any_blob(c.inputs_src[0], gc_blobs) {
@@ -1439,9 +1469,33 @@ pub fn (db *DB) compact_range(start []u8, end []u8) error {
 			db.mu.unlock()
 			return err_closed()
 		}
-		c := pick_compaction(db.vset.current, db.opts.base_level_bytes)
+		c := pick_blob_gc_compaction(db.vset.current, db.opts.blob_gc_ratio)
 		db.mu.unlock()
-		if c == nil || len(c.gc_blobs) == 0 {
+		if c == nil {
+			break
+		}
+		try db.run_compaction_step(c)
+	}
+	return nil
+}
+
+// Rewrites SSTs referencing fragmented blob files whose discarded byte ratio
+// meets opts.blob_gc_ratio (default 0.5), reclaiming dead blob disk space without
+// compacting unrelated levels.
+pub fn (db *DB) compact_blobs() error {
+	ratio := db.opts.blob_gc_ratio
+	if ratio <= 0.0 || ratio > 1.0 {
+		ratio = 0.5
+	}
+	for range 64 {
+		db.mu.lock()
+		if db.closed {
+			db.mu.unlock()
+			return err_closed()
+		}
+		c := pick_blob_gc_compaction(db.vset.current, ratio)
+		db.mu.unlock()
+		if c == nil {
 			break
 		}
 		try db.run_compaction_step(c)
@@ -1857,7 +1911,12 @@ pub fn (s *Snapshot) close() void {
 			break
 		}
 	}
+	should_compact := db.bg_running && !db.closed &&
+		pick_compaction(db.vset.current, db.opts.base_level_bytes, blob_gc_ratio_for(db.opts)) != nil
 	db.mu.unlock()
+	if should_compact {
+		db.signal_compact()
+	}
 }
 
 // Returns point-in-time metrics for the database.
@@ -1880,6 +1939,8 @@ pub fn (db *DB) stats() Stats {
 	st.blob_files = len(v.blobs)
 	for _, bm := range v.blobs {
 		st.blob_bytes += bm.file_size
+		st.blob_value_bytes += bm.value_bytes
+		st.blob_discarded_bytes += bm.discarded_bytes
 	}
 	db.mu.unlock()
 

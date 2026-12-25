@@ -124,3 +124,123 @@ fn test_blob_separation_gc_and_snapshot_safety(t *testing.T) void {
 	_, berr := db2.get([]u8("big-000"))
 	t.assert(errors.is(berr, err_not_found()), "deleted blob stays deleted")
 }
+
+fn test_auto_blob_gc_without_manual_compact(t *testing.T) void {
+	fs := new_mem_fs()
+	opts := Options{
+		fs: fs,
+		memtable_size: 65536,
+		block_size: 512,
+		blob_threshold: 512,
+		blob_gc_ratio: 0.4, // reclaim once >= 40% of a blob file is discarded
+		target_file_size: 65536,
+		base_level_bytes: 131072,
+		compression: Compression.zstd,
+	}
+
+	db, err := open("/auto_blob_gc", opts)
+	t.equal(err, nil, "open")
+	defer db.close()
+
+	// Write 16 large values into a single SST + single .blob file (24,000 value bytes).
+	for i := 0; i < 16; i++ {
+		k := []u8(fmt.sprintf("k-%03d", i))
+		v := make_blob_payload(fmt.sprintf("v1-%03d:", i), 1500)
+		t.equal(db.set(k, v), nil, "set v1")
+	}
+	t.equal(db.flush(), nil, "flush v1")
+	t.equal(db.stats().blob_files, 1, "single v1 blob file")
+
+	// Overwrite 10 of 16 keys (62.5% garbage > 40% threshold) across 3 flushes so
+	// L0 hits l0_compaction_trigger (4 = 1 v1 + 3 v2) and triggers compaction +
+	// automatic blob GC WITHOUT calling compact_range() or compact_blobs().
+	batches := [][]i64{{0, 1, 2, 3}, {4, 5, 6}, {7, 8, 9}}
+	for _, idxs := range batches {
+		for _, idx := range idxs {
+			k := []u8(fmt.sprintf("k-%03d", idx))
+			v := make_blob_payload(fmt.sprintf("v2-%03d:", idx), 1500)
+			t.equal(db.set(k, v), nil, "set v2")
+		}
+		t.equal(db.flush(), nil, "flush v2 batch")
+	}
+
+	// Automatic blob GC should have rewritten the 6 surviving v1 blobs and deleted
+	// the fragmented v1 blob file completely!
+	st := db.stats()
+	t.assert(st.blob_files > 0, "live blobs still exist")
+	t.equal(st.blob_discarded_bytes, 0, "auto blob GC reclaimed fragmented blob bytes")
+	t.equal(st.blob_value_bytes, 16 * 1500, "exact live blob value bytes after GC")
+
+	for i := 0; i < 16; i++ {
+		k := []u8(fmt.sprintf("k-%03d", i))
+		got, gerr := db.get(k)
+		t.equal(gerr, nil, "get after auto blob GC")
+		var want []u8
+		if i < 10 {
+			want = make_blob_payload(fmt.sprintf("v2-%03d:", i), 1500)
+		} else {
+			want = make_blob_payload(fmt.sprintf("v1-%03d:", i), 1500)
+		}
+		t.assert(bytes.equal(got, want), "value intact after auto blob GC")
+	}
+}
+
+fn test_disable_blob_gc_and_manual_compact_blobs(t *testing.T) void {
+	fs := new_mem_fs()
+	opts := Options{
+		fs: fs,
+		memtable_size: 65536,
+		block_size: 512,
+		blob_threshold: 512,
+		blob_gc_ratio: 0.4,
+		disable_blob_gc: true,
+		target_file_size: 65536,
+		base_level_bytes: 131072,
+		compression: Compression.zstd,
+	}
+
+	db, err := open("/manual_blob_gc", opts)
+	t.equal(err, nil, "open")
+	defer db.close()
+
+	for i := 0; i < 16; i++ {
+		k := []u8(fmt.sprintf("k-%03d", i))
+		v := make_blob_payload(fmt.sprintf("v1-%03d:", i), 1500)
+		t.equal(db.set(k, v), nil, "set v1")
+	}
+	t.equal(db.flush(), nil, "flush v1")
+
+	batches := [][]i64{{0, 1, 2, 3}, {4, 5, 6}, {7, 8, 9}}
+	for _, idxs := range batches {
+		for _, idx := range idxs {
+			k := []u8(fmt.sprintf("k-%03d", idx))
+			v := make_blob_payload(fmt.sprintf("v2-%03d:", idx), 1500)
+			t.equal(db.set(k, v), nil, "set v2")
+		}
+		t.equal(db.flush(), nil, "flush v2 batch")
+	}
+
+	// With disable_blob_gc=true, L0->L1 compaction drops overwritten handles and
+	// records discarded_bytes, but does NOT automatically rewrite the fragmented blob.
+	st_before := db.stats()
+	t.equal(st_before.blob_discarded_bytes, 10 * 1500, "fragmented blob retained when auto GC disabled")
+
+	// Manual compact_blobs() reclaims it on demand without compacting unrelated levels.
+	t.equal(db.compact_blobs(), nil, "manual compact_blobs")
+	st_after := db.stats()
+	t.equal(st_after.blob_discarded_bytes, 0, "manual compact_blobs reclaimed dead bytes")
+	t.assert(st_after.blob_value_bytes < st_before.blob_value_bytes, "total blob bytes shrank")
+
+	for i := 0; i < 16; i++ {
+		k := []u8(fmt.sprintf("k-%03d", i))
+		got, gerr := db.get(k)
+		t.equal(gerr, nil, "get after manual compact_blobs")
+		var want []u8
+		if i < 10 {
+			want = make_blob_payload(fmt.sprintf("v2-%03d:", i), 1500)
+		} else {
+			want = make_blob_payload(fmt.sprintf("v1-%03d:", i), 1500)
+		}
+		t.assert(bytes.equal(got, want), "value intact after manual compact_blobs")
+	}
+}

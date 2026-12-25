@@ -79,8 +79,18 @@ fn (b *BlobFileMeta) clone() *BlobFileMeta {
 	}
 }
 
-fn (b *BlobFileMeta) is_fragmented() bool {
-	return b.value_bytes > 0 && b.discarded_bytes * 2 >= b.value_bytes
+fn (b *BlobFileMeta) garbage_ratio() f64 {
+	if b.value_bytes <= 0 {
+		return 0.0
+	}
+	return f64(b.discarded_bytes) / f64(b.value_bytes)
+}
+
+fn (b *BlobFileMeta) is_fragmented(gc_ratio f64) bool {
+	if gc_ratio <= 0.0 || b.value_bytes <= 0 {
+		return false
+	}
+	return f64(b.discarded_bytes) >= f64(b.value_bytes) * gc_ratio
 }
 
 // Sequentially writes an immutable blob file for large values (>= blob_threshold).

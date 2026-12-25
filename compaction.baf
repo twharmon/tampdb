@@ -60,8 +60,71 @@ fn compute_level_targets(v *Version, base_bytes i64) [num_levels]i64 {
 	return targets
 }
 
+// Picks an SST compaction to rewrite the most fragmented blob file meeting gc_ratio,
+// or returns nil if no blob file exceeds the threshold.
+fn pick_blob_gc_compaction(v *Version, gc_ratio f64) *Compaction {
+	gc_blobs := v.fragmented_blobs(gc_ratio)
+	if len(gc_blobs) == 0 {
+		return nil
+	}
+
+	// Prioritize the fragmented blob with the most discarded bytes so each GC step
+	// reclaims the largest amount of dead space first.
+	var best_blob u64 = 0
+	var best_discard i64 = -1
+	for bnum := range gc_blobs {
+		if bm, ok := v.blobs[bnum]; ok {
+			if bm.discarded_bytes > best_discard || (bm.discarded_bytes == best_discard && bnum < best_blob) {
+				best_discard = bm.discarded_bytes
+				best_blob = bnum
+			}
+		}
+	}
+
+	// First look for an SST referencing best_blob; fallback to any SST referencing gc_blobs.
+	var target_lvl i64 = -1
+	var target_file *FileMeta
+	for pass := 0; pass < 2 && target_file == nil; pass++ {
+		for lvl := 0; lvl < num_levels && target_file == nil; lvl++ {
+			for _, f := range v.levels[lvl] {
+				if pass == 0 {
+					if file_refs_blob(f, best_blob) {
+						target_lvl = lvl
+						target_file = f
+						break
+					}
+				} else if file_refs_any_blob(f, gc_blobs) {
+					target_lvl = lvl
+					target_file = f
+					break
+				}
+			}
+		}
+	}
+	if target_file == nil {
+		return nil
+	}
+
+	// For L1+ files with no overlap below (including bottommost L6), rewrite in-place
+	// to avoid unnecessarily pushing cold files down empty levels.
+	if target_lvl >= 1 && (target_lvl == num_levels - 1 || !v.has_overlap_below(target_lvl, target_file.smallest, target_file.largest, target_file.largest_exclusive)) {
+		return &Compaction{
+			level: target_lvl,
+			out_level: target_lvl,
+			inputs_src: []*FileMeta{target_file},
+			inputs_dst: nil,
+			is_trivial: false,
+			gc_blobs: gc_blobs,
+		}
+	}
+	c := build_compaction_for_file(v, target_lvl, target_file)
+	c.is_trivial = false
+	c.gc_blobs = gc_blobs
+	return c
+}
+
 // Picks the highest-priority compaction for Version v, or returns nil if none needed.
-fn pick_compaction(v *Version, base_level_bytes i64) *Compaction {
+fn pick_compaction(v *Version, base_level_bytes i64, gc_ratio f64) *Compaction {
 	targets := compute_level_targets(v, base_level_bytes)
 
 	best_level := -1
@@ -85,35 +148,10 @@ fn pick_compaction(v *Version, base_level_bytes i64) *Compaction {
 	}
 
 	if best_level < 0 {
-		// Check if any blob file is fragmented (>= 50% discarded) and rewrite an SST referencing it.
-		gc_blobs := v.fragmented_blobs()
-		if len(gc_blobs) > 0 {
-			for lvl := 0; lvl < num_levels; lvl++ {
-				for _, f := range v.levels[lvl] {
-					if file_refs_any_blob(f, gc_blobs) {
-						if lvl < num_levels - 1 {
-							c := build_compaction_for_file(v, lvl, f)
-							c.is_trivial = false
-							c.gc_blobs = gc_blobs
-							return c
-						}
-						// Bottommost level: compact single file in-place to rewrite its blobs.
-						return &Compaction{
-							level: lvl,
-							out_level: lvl,
-							inputs_src: []*FileMeta{f},
-							inputs_dst: nil,
-							is_trivial: false,
-							gc_blobs: gc_blobs,
-						}
-					}
-				}
-			}
-		}
-		return nil
+		return pick_blob_gc_compaction(v, gc_ratio)
 	}
 	c := build_compaction_for_file(v, best_level, v.levels[best_level][0])
-	gc_blobs := v.fragmented_blobs()
+	gc_blobs := v.fragmented_blobs(gc_ratio)
 	if len(gc_blobs) > 0 {
 		c.gc_blobs = gc_blobs
 		if c.is_trivial && file_refs_any_blob(c.inputs_src[0], gc_blobs) {
@@ -121,6 +159,15 @@ fn pick_compaction(v *Version, base_level_bytes i64) *Compaction {
 		}
 	}
 	return c
+}
+
+fn file_refs_blob(f *FileMeta, target u64) bool {
+	for _, bnum := range f.blob_refs {
+		if bnum == target {
+			return true
+		}
+	}
+	return false
 }
 
 fn file_refs_any_blob(f *FileMeta, blobs map[u64]bool) bool {
