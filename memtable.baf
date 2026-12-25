@@ -1,0 +1,381 @@
+import (
+	"atomic"
+	"bytes"
+	"math/rand"
+	"unsafe"
+)
+
+// Arena-backed single-writer, lock-free multi-reader skiplist memtable.
+//
+// Nodes live inside immutable byte slabs (pointer-free `[]u8`), linked by
+// packed u64 handles `(slab_idx + 1) << 32 | offset`, so a large memtable
+// creates almost zero GC scan work.
+
+const skiplist_max_height i64 = 12
+const arena_max_slabs i64 = 1024
+const arena_init_slab_size i64 = 4096
+const arena_max_slab_size i64 = 262144 // 256 KiB
+
+// Node header layout in slab (all 8-byte aligned):
+//   [0..4)   key_len u32
+//   [4..8)   val_len u32
+//   [8..12)  height  u32
+//   [12..16) reserved u32
+//   [16 .. 16 + 8*height) next[level] u64 (atomic acquire/release)
+//   key bytes [key_len]
+//   val bytes [val_len]
+const node_header_size i64 = 16
+
+type ArenaSlab struct {
+	data []u8
+}
+
+type RangeDelSnapshot struct {
+	spans []RangeTombstone
+}
+
+type MemTable struct {
+	slabs       [arena_max_slabs]atomic.Pointer<ArenaSlab>
+	cur_slab    i64
+	cur_off     i64
+	next_cap    i64
+	used_bytes  atomic.I64
+	entry_count atomic.I64
+
+	head       u64
+	max_height atomic.I32
+	rng        rand.Rand
+
+	raw_rangedels []RangeTombstone
+	rangedels_pub atomic.Pointer<RangeDelSnapshot>
+
+	log_num u64
+	max_seq atomic.U64
+	refs    atomic.I32
+}
+
+fn new_memtable(log_num u64) *MemTable {
+	m := &MemTable{
+		cur_slab: -1,
+		cur_off: 0,
+		next_cap: arena_init_slab_size,
+		rng: rand.seeded(0x9e3779b97f4a7c15 ^ (log_num + 1)),
+		log_num: log_num,
+	}
+	m.max_height.store(1)
+	m.refs.store(1)
+	m.head = m.alloc_node(nil, nil, skiplist_max_height)
+	return m
+}
+
+fn (m *MemTable) ref() void {
+	_ = m.refs.add(1)
+}
+
+fn (m *MemTable) unref() bool {
+	return m.refs.add(-1) == 0
+}
+
+fn (m *MemTable) approx_size() i64 {
+	return m.used_bytes.load()
+}
+
+fn (m *MemTable) count() i64 {
+	return m.entry_count.load()
+}
+
+fn pack_node_ref(slab_idx i64, off i64) u64 {
+	return (u64(slab_idx + 1) << 32) | u64(off)
+}
+
+fn unpack_node_ref(nr u64) (i64, i64) {
+	return i64(nr >> 32) - 1, i64(nr & 0xffffffff)
+}
+
+fn align8(n i64) i64 {
+	return (n + 7) & -8
+}
+
+fn (m *MemTable) alloc_bytes(size i64) (i64, i64) {
+	need := align8(size)
+	if m.cur_slab >= 0 {
+		slab := m.slabs[m.cur_slab].load()
+		if m.cur_off + need <= len(slab.data) {
+			off := m.cur_off
+			m.cur_off += need
+			_ = m.used_bytes.add(need)
+			return m.cur_slab, off
+		}
+	}
+
+	idx := m.cur_slab + 1
+	if idx >= arena_max_slabs {
+		panic("tampdb: memtable exceeded maximum slab count")
+	}
+
+	cap_sz := m.next_cap
+	if cap_sz < need {
+		cap_sz = need
+	}
+	slab := &ArenaSlab{data: make([]u8, cap_sz)}
+	m.slabs[idx].store(slab)
+	m.cur_slab = idx
+	m.cur_off = need
+	if m.next_cap < arena_max_slab_size {
+		m.next_cap *= 2
+		if m.next_cap > arena_max_slab_size {
+			m.next_cap = arena_max_slab_size
+		}
+	}
+	_ = m.used_bytes.add(need)
+	return idx, 0
+}
+
+fn (m *MemTable) alloc_node(ikey []u8, val []u8, height i64) u64 {
+	total := node_header_size + height * 8 + len(ikey) + len(val)
+	slab_idx, off := m.alloc_bytes(total)
+	slab := m.slabs[slab_idx].load()
+	base := unsafe.slice_ptr(slab.data).add_bytes(off)
+	base.cast<u32>().store(u32(len(ikey)))
+	base.add_bytes(4).cast<u32>().store(u32(len(val)))
+	base.add_bytes(8).cast<u32>().store(u32(height))
+	base.add_bytes(12).cast<u32>().store(0)
+
+	// Next pointers are already zero-initialized from make([]u8, ...).
+	key_off := off + node_header_size + height * 8
+	if len(ikey) > 0 {
+		_ = copy(slab.data[key_off:key_off + len(ikey)], ikey)
+	}
+	val_off := key_off + len(ikey)
+	if len(val) > 0 {
+		_ = copy(slab.data[val_off:val_off + len(val)], val)
+	}
+	return pack_node_ref(slab_idx, off)
+}
+
+fn (m *MemTable) node_key(nr u64) []u8 {
+	slab_idx, off := unpack_node_ref(nr)
+	slab := m.slabs[slab_idx].load()
+	base := unsafe.slice_ptr(slab.data).add_bytes(off)
+	klen := i64(base.cast<u32>().load())
+	height := i64(base.add_bytes(8).cast<u32>().load())
+	key_off := off + node_header_size + height * 8
+	return slab.data[key_off:key_off + klen]
+}
+
+fn (m *MemTable) node_key_val(nr u64) ([]u8, []u8) {
+	slab_idx, off := unpack_node_ref(nr)
+	slab := m.slabs[slab_idx].load()
+	base := unsafe.slice_ptr(slab.data).add_bytes(off)
+	klen := i64(base.cast<u32>().load())
+	vlen := i64(base.add_bytes(4).cast<u32>().load())
+	height := i64(base.add_bytes(8).cast<u32>().load())
+	key_off := off + node_header_size + height * 8
+	val_off := key_off + klen
+	return slab.data[key_off:key_off + klen], slab.data[val_off:val_off + vlen]
+}
+
+fn (m *MemTable) node_next(nr u64, level i64) u64 {
+	slab_idx, off := unpack_node_ref(nr)
+	slab := m.slabs[slab_idx].load()
+	ptr := unsafe.slice_ptr(slab.data).add_bytes(off + node_header_size + level * 8).cast<u64>().ref()
+	return atomic.load(ptr, atomic.acquire)
+}
+
+fn (m *MemTable) set_node_next(nr u64, level i64, target u64) void {
+	slab_idx, off := unpack_node_ref(nr)
+	slab := m.slabs[slab_idx].load()
+	ptr := unsafe.slice_ptr(slab.data).add_bytes(off + node_header_size + level * 8).cast<u64>().ref()
+	atomic.store(ptr, target, atomic.release)
+}
+
+fn (m *MemTable) random_height() i64 {
+	h := 1
+	// Branching factor 4 gives compact node headers and O(log N) search.
+	for h < skiplist_max_height && (m.rng.next_u32() & 3) == 0 {
+		h++
+	}
+	return h
+}
+
+// Inserts an entry into the skiplist. Caller must serialize writers.
+fn (m *MemTable) put_internal(user_key []u8, seq u64, kind KeyKind, val []u8) void {
+	if seq > m.max_seq.load() {
+		m.max_seq.store(seq)
+	}
+	if kind == KeyKind.range_delete {
+		m.add_rangedel(user_key, val, seq)
+		return
+	}
+	ikey := InternalKey{user_key: user_key, seq: seq, kind: kind}.encode()
+
+	var prev [skiplist_max_height]u64
+	cur := m.head
+	lvl := i64(m.max_height.load()) - 1
+	for {
+		next := m.node_next(cur, lvl)
+		if next != 0 && compare_internal_raw(m.node_key(next), ikey) < 0 {
+			cur = next
+		} else {
+			prev[lvl] = cur
+			if lvl == 0 {
+				break
+			}
+			lvl--
+		}
+	}
+
+	height := m.random_height()
+	cur_max := i64(m.max_height.load())
+	if height > cur_max {
+		for i := cur_max; i < height; i++ {
+			prev[i] = m.head
+		}
+		m.max_height.store(i32(height))
+	}
+
+	node := m.alloc_node(ikey, val, height)
+	// Link bottom-up with release stores so concurrent readers never observe
+	// an upper link pointing past an unlinked lower level.
+	for i := 0; i < height; i++ {
+		m.set_node_next(node, i, m.node_next(prev[i], i))
+		m.set_node_next(prev[i], i, node)
+	}
+	_ = m.entry_count.add(1)
+}
+
+fn (m *MemTable) add_rangedel(start []u8, end []u8, seq u64) void {
+	if bytes.compare(start, end) >= 0 {
+		return
+	}
+	m.raw_rangedels = append(m.raw_rangedels, RangeTombstone{
+		start: clone_bytes(start),
+		end: clone_bytes(end),
+		seq: seq,
+	})
+	frag := fragment_rangedels(m.raw_rangedels)
+	m.rangedels_pub.store(&RangeDelSnapshot{spans: frag})
+	_ = m.used_bytes.add(len(start) + len(end) + 24)
+	_ = m.entry_count.add(1)
+}
+
+fn (m *MemTable) fragmented_rangedels() []RangeTombstone {
+	snap := m.rangedels_pub.load()
+	if snap == nil {
+		return nil
+	}
+	return snap.spans
+}
+
+// Finds the first node with key >= target, or 0 if none.
+fn (m *MemTable) find_ge(target []u8) u64 {
+	cur := m.head
+	lvl := i64(m.max_height.load()) - 1
+	for {
+		next := m.node_next(cur, lvl)
+		if next != 0 && compare_internal_raw(m.node_key(next), target) < 0 {
+			cur = next
+		} else {
+			if lvl == 0 {
+				return next
+			}
+			lvl--
+		}
+	}
+}
+
+// Point lookup result for a single layer (memtable or SST).
+type LookupStatus enum u8 {
+	not_found = 0
+	found = 1
+	deleted = 2
+}
+
+// Looks up user_key at read_seq inside this memtable, checking both point
+// entries and range tombstones.
+fn (m *MemTable) get(user_key []u8, read_seq u64) (LookupStatus, []u8, u64) {
+	rd_seq := fragmented_max_seq(m.fragmented_rangedels(), user_key, read_seq)
+
+	seek := InternalKey{user_key: user_key, seq: read_seq, kind: KeyKind.max_kind}.encode()
+	node := m.find_ge(seek)
+	if node != 0 {
+		rk, rv := m.node_key_val(node)
+		ik, ok := decode_internal_key(rk)
+		if ok && bytes.equal(ik.user_key, user_key) {
+			if rd_seq > ik.seq {
+				return LookupStatus.deleted, nil, rd_seq
+			}
+			if ik.kind == KeyKind.delete {
+				return LookupStatus.deleted, nil, ik.seq
+			}
+			return LookupStatus.found, clone_bytes(rv), ik.seq
+		}
+	}
+	if rd_seq > 0 {
+		return LookupStatus.deleted, nil, rd_seq
+	}
+	return LookupStatus.not_found, nil, 0
+}
+
+// Pull iterator over point entries in a MemTable.
+type MemIter struct {
+	mem  *MemTable
+	node u64
+	ikey []u8
+	val  []u8
+}
+
+fn (m *MemTable) new_iter() *MemIter {
+	return &MemIter{mem: m, node: 0}
+}
+
+fn (it *MemIter) load_current() void {
+	if it.node == 0 {
+		it.ikey = nil
+		it.val = nil
+		return
+	}
+	it.ikey, it.val = it.mem.node_key_val(it.node)
+}
+
+fn (it *MemIter) first() bool {
+	it.node = it.mem.node_next(it.mem.head, 0)
+	it.load_current()
+	return it.node != 0
+}
+
+fn (it *MemIter) seek(target_ikey []u8) bool {
+	it.node = it.mem.find_ge(target_ikey)
+	it.load_current()
+	return it.node != 0
+}
+
+fn (it *MemIter) next() bool {
+	if it.node == 0 {
+		return false
+	}
+	it.node = it.mem.node_next(it.node, 0)
+	it.load_current()
+	return it.node != 0
+}
+
+fn (it *MemIter) valid() bool {
+	return it.node != 0
+}
+
+fn (it *MemIter) key() []u8 {
+	return it.ikey
+}
+
+fn (it *MemIter) value() []u8 {
+	return it.val
+}
+
+fn (it *MemIter) err() error {
+	return nil
+}
+
+fn (it *MemIter) close() error {
+	it.node = 0
+	return nil
+}

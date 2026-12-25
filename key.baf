@@ -1,0 +1,321 @@
+import (
+	"bytes"
+	"encoding/binary"
+	"slices"
+)
+
+// Kind tag stored in the low 8 bits of an internal key's 8-byte trailer.
+pub type KeyKind enum u8 {
+	delete = 0
+	put = 1
+	range_delete = 2
+	put_blob = 3
+	max_kind = 255
+}
+
+const max_seq_num u64 = (u64(1) << 56) - 1
+const internal_trailer_len i64 = 8
+
+fn make_trailer(seq u64, kind KeyKind) u64 {
+	return (seq << 8) | u64(u8(kind))
+}
+
+fn split_trailer(trailer u64) (u64, KeyKind) {
+	seq := trailer >> 8
+	kind, ok := enum_from<KeyKind>(u8(trailer & 0xff))
+	if !ok {
+		return seq, KeyKind.delete
+	}
+	return seq, kind
+}
+
+// Decoded view of an internal key. `user_key` may alias backing storage.
+type InternalKey struct {
+	user_key []u8
+	seq      u64
+	kind     KeyKind
+}
+
+fn (k InternalKey) trailer() u64 {
+	return make_trailer(k.seq, k.kind)
+}
+
+fn (k InternalKey) encode() []u8 {
+	out := make([]u8, len(k.user_key) + internal_trailer_len)
+	_ = copy(out, k.user_key)
+	binary.little_endian().put_u64(out[len(k.user_key):], k.trailer())
+	return out
+}
+
+fn (k InternalKey) append_to(dst []u8) []u8 {
+	dst = append(dst, ...k.user_key)
+	return binary.little_endian().append_u64(dst, k.trailer())
+}
+
+fn (k InternalKey) clone() InternalKey {
+	return InternalKey{
+		user_key: clone_bytes(k.user_key),
+		seq: k.seq,
+		kind: k.kind,
+	}
+}
+
+fn decode_internal_key(raw []u8) (InternalKey, bool) {
+	if len(raw) < internal_trailer_len {
+		return InternalKey{}, false
+	}
+	n := len(raw) - internal_trailer_len
+	trailer := binary.little_endian().u64(raw[n:])
+	seq, kind := split_trailer(trailer)
+	return InternalKey{
+		user_key: raw[:n],
+		seq: seq,
+		kind: kind,
+	}, true
+}
+
+fn internal_user_key(raw []u8) []u8 {
+	return raw[:len(raw) - internal_trailer_len]
+}
+
+fn internal_trailer(raw []u8) u64 {
+	return binary.little_endian().u64(raw[len(raw) - internal_trailer_len:])
+}
+
+// Compares two encoded internal keys: user_key ascending, trailer descending.
+fn compare_internal_raw(a []u8, b []u8) i64 {
+	ua := a[:len(a) - internal_trailer_len]
+	ub := b[:len(b) - internal_trailer_len]
+	if c := bytes.compare(ua, ub); c != 0 {
+		return c
+	}
+	ta := binary.little_endian().u64(a[len(ua):])
+	tb := binary.little_endian().u64(b[len(ub):])
+	if ta > tb {
+		return -1
+	}
+	if ta < tb {
+		return 1
+	}
+	return 0
+}
+
+// Compares two decoded internal keys: user_key ascending, trailer descending.
+fn compare_internal(a InternalKey, b InternalKey) i64 {
+	if c := bytes.compare(a.user_key, b.user_key); c != 0 {
+		return c
+	}
+	ta := a.trailer()
+	tb := b.trailer()
+	if ta > tb {
+		return -1
+	}
+	if ta < tb {
+		return 1
+	}
+	return 0
+}
+
+fn clone_bytes(src []u8) []u8 {
+	if src == nil {
+		return nil
+	}
+	out := make([]u8, len(src))
+	_ = copy(out, src)
+	return out
+}
+
+// Returns the shortest user key s with a <= s < b (caller guarantees a < b).
+fn short_user_separator(a []u8, b []u8) []u8 {
+	min_len := len(a)
+	if len(b) < min_len {
+		min_len = len(b)
+	}
+	diff := 0
+	for diff < min_len && a[diff] == b[diff] {
+		diff++
+	}
+	if diff < min_len {
+		ab := a[diff]
+		if ab < 0xff && ab + 1 < b[diff] {
+			out := make([]u8, diff + 1)
+			_ = copy(out, a[:diff + 1])
+			out[diff] = ab + 1
+			return out
+		}
+	}
+	return clone_bytes(a)
+}
+
+// Returns an encoded internal key s such that a <= s < b (caller guarantees a < b).
+fn short_internal_separator(a []u8, b []u8) []u8 {
+	ua := internal_user_key(a)
+	ub := internal_user_key(b)
+	if bytes.compare(ua, ub) == 0 {
+		return clone_bytes(a)
+	}
+	// ua < ub; any internal key (sep, 0) with ua <= sep < ub satisfies a <= sep < b
+	// because trailer 0 is the largest (last) trailer for sep.
+	sep := short_user_separator(ua, ub)
+	return InternalKey{user_key: sep, seq: 0, kind: KeyKind.delete}.encode()
+}
+
+// Returns an encoded internal key s >= a that is as short as possible.
+fn short_internal_successor(a []u8) []u8 {
+	ua := internal_user_key(a)
+	for i := 0; i < len(ua); i++ {
+		if ua[i] != 0xff {
+			out := make([]u8, i + 1)
+			_ = copy(out, ua[:i + 1])
+			out[i] = ua[i] + 1
+			return InternalKey{user_key: out, seq: max_seq_num, kind: KeyKind.max_kind}.encode()
+		}
+	}
+	return clone_bytes(a)
+}
+
+// A half-open range deletion [start, end) created at seq.
+type RangeTombstone struct {
+	start []u8
+	end   []u8
+	seq   u64
+}
+
+fn (r RangeTombstone) clone() RangeTombstone {
+	return RangeTombstone{
+		start: clone_bytes(r.start),
+		end: clone_bytes(r.end),
+		seq: r.seq,
+	}
+}
+
+fn (r RangeTombstone) contains(key []u8) bool {
+	return bytes.compare(key, r.start) >= 0 && bytes.compare(key, r.end) < 0
+}
+
+// Fragments possibly overlapping range tombstones into disjoint [start, end) intervals.
+// Within each disjoint interval, entries are sorted by seq descending (duplicates dropped).
+// Intervals are sorted by start ascending.
+fn fragment_rangedels(spans []RangeTombstone) []RangeTombstone {
+	if len(spans) == 0 {
+		return nil
+	}
+
+	// Collect all valid endpoints and sort/deduplicate them.
+	pts := make([][]u8, 0, len(spans) * 2)
+	valid := make([]RangeTombstone, 0, len(spans))
+	for _, s := range spans {
+		if bytes.compare(s.start, s.end) < 0 {
+			valid = append(valid, s)
+			pts = append(pts, s.start)
+			pts = append(pts, s.end)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	slices.sort_func(pts, (a, b) => bytes.compare(a, b))
+	unique := make([][]u8, 0, len(pts))
+	for _, p := range pts {
+		if len(unique) == 0 || bytes.compare(unique[len(unique) - 1], p) != 0 {
+			unique = append(unique, p)
+		}
+	}
+
+	// Sort input spans by start ascending so we can sweep endpoints cleanly.
+	slices.sort_func(valid, (a, b) => {
+		if c := bytes.compare(a.start, b.start); c != 0 {
+			return c
+		}
+		if a.seq > b.seq {
+			return -1
+		}
+		if a.seq < b.seq {
+			return 1
+		}
+		return bytes.compare(a.end, b.end)
+	})
+
+	out := make([]RangeTombstone, 0, len(valid))
+	active := make([]RangeTombstone, 0, 8)
+	vi := 0
+	for i := 0; i + 1 < len(unique); i++ {
+		seg_start := unique[i]
+		seg_end := unique[i + 1]
+
+		for vi < len(valid) && bytes.compare(valid[vi].start, seg_start) <= 0 {
+			active = append(active, valid[vi])
+			vi++
+		}
+
+		// Drop spans that ended at or before seg_start.
+		kept := active[:0]
+		for _, s := range active {
+			if bytes.compare(s.end, seg_start) > 0 {
+				kept = append(kept, s)
+			}
+		}
+		active = kept
+		if len(active) == 0 {
+			continue
+		}
+
+		// Emit active seqs in descending order, deduplicated.
+		seqs := make([]u64, len(active))
+		for j, s := range active {
+			seqs[j] = s.seq
+		}
+		slices.sort_func(seqs, (a, b) => {
+			if a > b {
+				return -1
+			}
+			if a < b {
+				return 1
+			}
+			return 0
+		})
+		for j, seq := range seqs {
+			if j > 0 && seqs[j - 1] == seq {
+				continue
+			}
+			out = append(out, RangeTombstone{
+				start: clone_bytes(seg_start),
+				end: clone_bytes(seg_end),
+				seq: seq,
+			})
+		}
+	}
+	return out
+}
+
+// Returns the highest tombstone seq <= read_seq covering key in a fragmented slice,
+// or 0 if key is not covered.
+fn fragmented_max_seq(spans []RangeTombstone, key []u8, read_seq u64) u64 {
+	if len(spans) == 0 {
+		return 0
+	}
+	// Binary search for the first span with end > key.
+	lo := 0
+	hi := len(spans)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if bytes.compare(spans[mid].end, key) <= 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo >= len(spans) {
+		return 0
+	}
+	if bytes.compare(key, spans[lo].start) < 0 {
+		return 0
+	}
+	seg_start := spans[lo].start
+	for i := lo; i < len(spans) && bytes.compare(spans[i].start, seg_start) == 0; i++ {
+		if spans[i].seq <= read_seq {
+			return spans[i].seq
+		}
+	}
+	return 0
+}

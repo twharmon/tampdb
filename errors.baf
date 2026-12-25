@@ -1,0 +1,75 @@
+//! tampdb is an embedded LSM-tree key-value storage engine for raw byte slices.
+
+import (
+	"hash/crc32"
+	"sync"
+)
+
+type SentinelError struct {
+	msg str
+}
+
+pub fn (e *SentinelError) error() str {
+	return e.msg
+}
+
+var not_found_err = SentinelError{msg: "tampdb: key not found"}
+var closed_err = SentinelError{msg: "tampdb: database is closed"}
+var corrupt_err = SentinelError{msg: "tampdb: corrupt data"}
+var locked_err = SentinelError{msg: "tampdb: database is locked by another process"}
+var invalid_arg_err = SentinelError{msg: "tampdb: invalid argument"}
+
+// Returns the sentinel error reported when a key does not exist.
+pub fn err_not_found() error {
+	return &not_found_err
+}
+
+// Returns the sentinel error reported when operating on a closed database or snapshot.
+pub fn err_closed() error {
+	return &closed_err
+}
+
+// Returns the sentinel error reported when on-disk data fails checksum or format validation.
+pub fn err_corrupt() error {
+	return &corrupt_err
+}
+
+// Returns the sentinel error reported when another writer already holds the DB lock.
+pub fn err_locked() error {
+	return &locked_err
+}
+
+// Returns the sentinel error reported for invalid options or arguments.
+pub fn err_invalid_arg() error {
+	return &invalid_arg_err
+}
+
+const crc_mask_delta u32 = 0xa282ead8
+
+var crc32c_once sync.Once
+var crc32c_table *crc32.Table
+
+fn castagnoli_table() *crc32.Table {
+	crc32c_once.do(() => {
+		crc32c_table = crc32.make_table(crc32.castagnoli)
+	})
+	return crc32c_table
+}
+
+fn crc32c(data []u8) u32 {
+	return crc32.checksum(data, castagnoli_table())
+}
+
+fn crc32c_update(crc u32, data []u8) u32 {
+	return crc32.update(crc, castagnoli_table(), data)
+}
+
+// Masks a CRC so embedded checksums do not produce self-canceling patterns.
+fn mask_crc(crc u32) u32 {
+	return ((crc >> 15) | (crc << 17)) + crc_mask_delta
+}
+
+fn unmask_crc(masked u32) u32 {
+	rot := masked - crc_mask_delta
+	return (rot >> 17) | (rot << 15)
+}

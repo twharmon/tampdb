@@ -1,0 +1,532 @@
+import (
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+)
+
+// Readable random-access file handle.
+pub type ReadableFile interface {
+	read_at(buf []u8, offset i64) (i64, error)
+	size() (i64, error)
+	close() error
+}
+
+// Sequential writable file handle.
+pub type WritableFile interface {
+	write(data []u8) error
+	sync() error
+	close() error
+}
+
+// Exclusive database directory lock handle.
+pub type FileLock interface {
+	unlock() error
+}
+
+// Minimal filesystem abstraction used by tampdb for portability and crash testing.
+pub type FS interface {
+	open(path str) (ReadableFile, error)
+	create(path str) (WritableFile, error)
+	open_append(path str) (WritableFile, error)
+	remove(path str) error
+	rename(oldpath str, newpath str) error
+	mkdir_all(path str) error
+	list(dir str) ([]str, error)
+	stat_size(path str) (i64, error)
+	exists(path str) bool
+	sync_dir(dir str) error
+	lock(path str) (FileLock, error)
+}
+
+// --- Real OS filesystem ---
+
+type OSFS struct {}
+
+// Returns the default OS-backed filesystem implementation.
+pub fn os_fs() FS {
+	return &OSFS{}
+}
+
+type OSReadableFile struct {
+	file *os.File
+}
+
+fn (f *OSReadableFile) read_at(buf []u8, offset i64) (i64, error) {
+	return f.file.read_at(buf, offset)
+}
+
+fn (f *OSReadableFile) size() (i64, error) {
+	info := try f.file.stat()
+	return info.size, nil
+}
+
+fn (f *OSReadableFile) close() error {
+	return f.file.close()
+}
+
+type OSWritableFile struct {
+	file *os.File
+}
+
+fn (f *OSWritableFile) write(data []u8) error {
+	for len(data) > 0 {
+		n := try f.file.write(data)
+		if n == 0 {
+			return io.short_write()
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+fn (f *OSWritableFile) sync() error {
+	return f.file.datasync()
+}
+
+fn (f *OSWritableFile) close() error {
+	return f.file.close()
+}
+
+type OSFileLock struct {
+	file *os.File
+}
+
+fn (l *OSFileLock) unlock() error {
+	if l.file == nil {
+		return nil
+	}
+	f := l.file
+	l.file = nil
+	_ = f.unlock()
+	return f.close()
+}
+
+fn (fs *OSFS) open(path str) (ReadableFile, error) {
+	f := try os.open(path)
+	return &OSReadableFile{file: f}, nil
+}
+
+fn (fs *OSFS) create(path str) (WritableFile, error) {
+	f := try os.open_file(path, os.o_wronly | os.o_create | os.o_trunc, 0x1a4)
+	return &OSWritableFile{file: f}, nil
+}
+
+fn (fs *OSFS) open_append(path str) (WritableFile, error) {
+	f := try os.open_file(path, os.o_wronly | os.o_create | os.o_append, 0x1a4)
+	return &OSWritableFile{file: f}, nil
+}
+
+fn (fs *OSFS) remove(path str) error {
+	return os.remove(path)
+}
+
+fn (fs *OSFS) rename(oldpath str, newpath str) error {
+	return os.rename(oldpath, newpath)
+}
+
+fn (fs *OSFS) mkdir_all(path str) error {
+	return os.mkdir_all(path, 0x1ed)
+}
+
+fn (fs *OSFS) list(dir str) ([]str, error) {
+	entries := try os.read_dir(dir)
+	names := make([]str, len(entries))
+	for i, e := range entries {
+		names[i] = e.name
+	}
+	return names, nil
+}
+
+fn (fs *OSFS) stat_size(path str) (i64, error) {
+	info := try os.stat(path)
+	return info.size, nil
+}
+
+fn (fs *OSFS) exists(path str) bool {
+	return os.exists(path)
+}
+
+fn (fs *OSFS) sync_dir(dir str) error {
+	d := try os.open_file(dir, os.o_rdonly, 0)
+	defer d.close()
+	return d.sync()
+}
+
+fn (fs *OSFS) lock(path str) (FileLock, error) {
+	f := try os.open_file(path, os.o_rdwr | os.o_create, 0x1a4)
+	ok, err := f.try_lock(true)
+	if err != nil {
+		_ = f.close()
+		return nil, err
+	}
+	if !ok {
+		_ = f.close()
+		return nil, err_locked()
+	}
+	return &OSFileLock{file: f}, nil
+}
+
+// --- In-memory deterministic filesystem (with crash-snapshot support) ---
+
+type MemInode struct {
+	data        []u8
+	synced_data []u8
+	locked      bool
+}
+
+// In-memory filesystem supporting durable vs unsynced state for crash testing.
+pub type MemFS struct {
+	mu          sync.Mutex
+	dirs        map[str]bool
+	files       map[str]*MemInode
+	synced_dirs map[str]bool
+	synced_map  map[str]*MemInode
+}
+
+// Creates a new empty in-memory filesystem.
+pub fn new_mem_fs() *MemFS {
+	return &MemFS{
+		dirs: map[str]bool{"/": true, ".": true},
+		files: make(map[str]*MemInode),
+		synced_dirs: map[str]bool{"/": true, ".": true},
+		synced_map: make(map[str]*MemInode),
+	}
+}
+
+fn clean_mem_path(p str) str {
+	c := filepath.clean(p)
+	if c == "" {
+		return "."
+	}
+	return c
+}
+
+// Returns a new MemFS representing the durable state after a sudden power loss:
+// only synced directory entries and synced file bytes survive.
+pub fn (fs *MemFS) crash_snapshot() *MemFS {
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	out := new_mem_fs()
+	for d, ok := range fs.synced_dirs {
+		if ok {
+			out.dirs[d] = true
+			out.synced_dirs[d] = true
+		}
+	}
+	for path, inode := range fs.synced_map {
+		copied := clone_bytes(inode.synced_data)
+		ni := &MemInode{
+			data: copied,
+			synced_data: clone_bytes(copied),
+		}
+		out.files[path] = ni
+		out.synced_map[path] = ni
+	}
+	return out
+}
+
+// Returns a crash snapshot where one specific file also retains an extra partial
+// unsynced prefix (for testing torn WAL/MANIFEST tail recovery).
+pub fn (fs *MemFS) crash_snapshot_with_torn_tail(path str, extra_bytes i64) *MemFS {
+	snap := fs.crash_snapshot()
+	p := clean_mem_path(path)
+	fs.mu.lock()
+	live, ok := fs.files[p]
+	var torn []u8
+	if ok {
+		synced_len := len(live.synced_data)
+		target := synced_len + extra_bytes
+		if target > len(live.data) {
+			target = len(live.data)
+		}
+		if target > 0 {
+			torn = clone_bytes(live.data[:target])
+		}
+	}
+	fs.mu.unlock()
+	if ok && torn != nil {
+		ni := &MemInode{
+			data: torn,
+			synced_data: clone_bytes(torn),
+		}
+		snap.files[p] = ni
+		snap.synced_map[p] = ni
+	}
+	return snap
+}
+
+type MemReadableFile struct {
+	fs     *MemFS
+	inode  *MemInode
+	closed bool
+}
+
+fn (f *MemReadableFile) read_at(buf []u8, offset i64) (i64, error) {
+	if f.closed {
+		return 0, errors.new("memfs: file closed")
+	}
+	if offset < 0 {
+		return 0, err_invalid_arg()
+	}
+	f.fs.mu.lock()
+	defer f.fs.mu.unlock()
+	if offset >= len(f.inode.data) {
+		return 0, io.eof()
+	}
+	n := copy(buf, f.inode.data[offset:])
+	if n < len(buf) {
+		return n, io.eof()
+	}
+	return n, nil
+}
+
+fn (f *MemReadableFile) size() (i64, error) {
+	if f.closed {
+		return 0, errors.new("memfs: file closed")
+	}
+	f.fs.mu.lock()
+	defer f.fs.mu.unlock()
+	return len(f.inode.data), nil
+}
+
+fn (f *MemReadableFile) close() error {
+	f.closed = true
+	return nil
+}
+
+type MemWritableFile struct {
+	fs     *MemFS
+	inode  *MemInode
+	closed bool
+}
+
+fn (f *MemWritableFile) write(data []u8) error {
+	if f.closed {
+		return errors.new("memfs: file closed")
+	}
+	f.fs.mu.lock()
+	defer f.fs.mu.unlock()
+	f.inode.data = append(f.inode.data, ...data)
+	return nil
+}
+
+fn (f *MemWritableFile) sync() error {
+	if f.closed {
+		return errors.new("memfs: file closed")
+	}
+	f.fs.mu.lock()
+	defer f.fs.mu.unlock()
+	f.inode.synced_data = clone_bytes(f.inode.data)
+	return nil
+}
+
+fn (f *MemWritableFile) close() error {
+	f.closed = true
+	return nil
+}
+
+type MemFileLock struct {
+	fs    *MemFS
+	inode *MemInode
+}
+
+fn (l *MemFileLock) unlock() error {
+	if l.inode == nil {
+		return nil
+	}
+	l.fs.mu.lock()
+	l.inode.locked = false
+	l.fs.mu.unlock()
+	l.inode = nil
+	return nil
+}
+
+pub fn (fs *MemFS) open(path str) (ReadableFile, error) {
+	p := clean_mem_path(path)
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	inode, ok := fs.files[p]
+	if !ok {
+		return nil, errors.new("memfs: file not found: " + p)
+	}
+	return &MemReadableFile{fs: fs, inode: inode}, nil
+}
+
+pub fn (fs *MemFS) create(path str) (WritableFile, error) {
+	p := clean_mem_path(path)
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	inode := &MemInode{data: []u8{}, synced_data: []u8{}}
+	fs.files[p] = inode
+	return &MemWritableFile{fs: fs, inode: inode}, nil
+}
+
+pub fn (fs *MemFS) open_append(path str) (WritableFile, error) {
+	p := clean_mem_path(path)
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	inode, ok := fs.files[p]
+	if !ok {
+		inode = &MemInode{data: []u8{}, synced_data: []u8{}}
+		fs.files[p] = inode
+	}
+	return &MemWritableFile{fs: fs, inode: inode}, nil
+}
+
+pub fn (fs *MemFS) remove(path str) error {
+	p := clean_mem_path(path)
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	if _, ok := fs.files[p]; !ok {
+		return errors.new("memfs: file not found: " + p)
+	}
+	delete(fs.files, p)
+	return nil
+}
+
+pub fn (fs *MemFS) rename(oldpath str, newpath str) error {
+	op := clean_mem_path(oldpath)
+	np := clean_mem_path(newpath)
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	inode, ok := fs.files[op]
+	if !ok {
+		return errors.new("memfs: file not found: " + op)
+	}
+	delete(fs.files, op)
+	fs.files[np] = inode
+	return nil
+}
+
+pub fn (fs *MemFS) mkdir_all(path str) error {
+	p := clean_mem_path(path)
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	fs.dirs[p] = true
+	fs.synced_dirs[p] = true
+	return nil
+}
+
+pub fn (fs *MemFS) list(dir str) ([]str, error) {
+	d := clean_mem_path(dir)
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	if !fs.dirs[d] {
+		return nil, errors.new("memfs: directory not found: " + d)
+	}
+	names := []str{}
+	for path := range fs.files {
+		if clean_mem_path(filepath.dir(path)) == d {
+			names = append(names, filepath.base(path))
+		}
+	}
+	slices.sort(names)
+	return names, nil
+}
+
+pub fn (fs *MemFS) stat_size(path str) (i64, error) {
+	p := clean_mem_path(path)
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	inode, ok := fs.files[p]
+	if !ok {
+		return 0, errors.new("memfs: file not found: " + p)
+	}
+	return len(inode.data), nil
+}
+
+pub fn (fs *MemFS) exists(path str) bool {
+	p := clean_mem_path(path)
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	if _, ok := fs.files[p]; ok {
+		return true
+	}
+	return fs.dirs[p]
+}
+
+pub fn (fs *MemFS) sync_dir(dir str) error {
+	d := clean_mem_path(dir)
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	if !fs.dirs[d] {
+		return errors.new("memfs: directory not found: " + d)
+	}
+	fs.synced_dirs[d] = true
+	// Snapshot directory membership of d into synced_map.
+	to_remove := []str{}
+	for path := range fs.synced_map {
+		if clean_mem_path(filepath.dir(path)) == d {
+			to_remove = append(to_remove, path)
+		}
+	}
+	for _, path := range to_remove {
+		delete(fs.synced_map, path)
+	}
+	for path, inode := range fs.files {
+		if clean_mem_path(filepath.dir(path)) == d {
+			fs.synced_map[path] = inode
+		}
+	}
+	return nil
+}
+
+pub fn (fs *MemFS) lock(path str) (FileLock, error) {
+	p := clean_mem_path(path)
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	inode, ok := fs.files[p]
+	if !ok {
+		inode = &MemInode{data: []u8{}, synced_data: []u8{}}
+		fs.files[p] = inode
+	}
+	if inode.locked {
+		return nil, err_locked()
+	}
+	inode.locked = true
+	return &MemFileLock{fs: fs, inode: inode}, nil
+}
+
+// Helper for reading an entire file from FS.
+fn read_all_fs(fs FS, path str) ([]u8, error) {
+	f := try fs.open(path)
+	defer f.close()
+	sz := try f.size()
+	if sz == 0 {
+		return []u8{}, nil
+	}
+	buf := make([]u8, sz)
+	n, err := f.read_at(buf, 0)
+	if err != nil && !errors.is(err, io.eof()) {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
+// Writes data atomically to path using a temp file + sync + rename + dir sync.
+fn write_file_atomic_fs(fs FS, dir str, name str, data []u8) error {
+	tmp := filepath.join(dir, name + ".tmp")
+	dst := filepath.join(dir, name)
+	f := try fs.create(tmp)
+	if err := f.write(data); err != nil {
+		_ = f.close()
+		_ = fs.remove(tmp)
+		return err
+	}
+	if err := f.sync(); err != nil {
+		_ = f.close()
+		_ = fs.remove(tmp)
+		return err
+	}
+	try f.close()
+	try fs.rename(tmp, dst)
+	return fs.sync_dir(dir)
+}
+
+fn has_suffix(s str, suffix str) bool {
+	return strings.has_suffix(s, suffix)
+}

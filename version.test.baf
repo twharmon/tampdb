@@ -1,0 +1,90 @@
+import (
+	"bytes"
+	"testing"
+)
+
+fn test_file_overlap_exclusive_bounds(t *testing.T) void {
+	// [a, d) and [d, f] must NOT overlap!
+	a := &FileMeta{file_num: 1, smallest: []u8("a"), largest: []u8("d"), largest_exclusive: true}
+	b := &FileMeta{file_num: 2, smallest: []u8("d"), largest: []u8("f"), largest_exclusive: false}
+	t.assert(!files_overlap(a, b), "[a,d) and [d,f] do not overlap")
+	t.assert(!a.contains_user_key([]u8("d")), "[a,d) excludes d")
+	t.assert(a.key_after_file([]u8("d")), "d is after [a,d)")
+	t.assert(b.contains_user_key([]u8("d")), "[d,f] includes d")
+
+	// [a, d] and [d, f] DO overlap at d.
+	a_inc := &FileMeta{file_num: 3, smallest: []u8("a"), largest: []u8("d"), largest_exclusive: false}
+	t.assert(files_overlap(a_inc, b), "[a,d] and [d,f] overlap")
+
+	// Binary search picks b for key "d".
+	idx := find_file_for_key([]*FileMeta{a, b}, []u8("d"))
+	t.equal(idx, 1, "find_file_for_key lands on [d,f]")
+}
+
+fn test_version_edit_and_manifest_recovery(t *testing.T) void {
+	fs := new_mem_fs()
+	t.equal(fs.mkdir_all("/db"), nil, "mkdir")
+
+	vs := new_version_set(fs, "/db")
+	is_new, err := vs.recover(true)
+	t.equal(err, nil, "init recover")
+	t.assert(is_new, "newly created")
+
+	f1 := &FileMeta{
+		file_num: vs.alloc_file_num(),
+		level: 0,
+		file_size: 4096,
+		smallest: []u8("a"),
+		largest: []u8("m"),
+		largest_exclusive: false,
+		has_rangedel: true,
+	}
+	f2 := &FileMeta{
+		file_num: vs.alloc_file_num(),
+		level: 1,
+		file_size: 8192,
+		smallest: []u8("n"),
+		largest: []u8("z"),
+		largest_exclusive: true,
+		has_rangedel: true,
+	}
+	edit := VersionEdit{
+		has_log_num: true,
+		log_num: 5,
+		has_last_seq: true,
+		last_seq: 42,
+		added: []*FileMeta{f1, f2},
+	}
+	t.equal(vs.log_and_apply(&edit), nil, "log_and_apply")
+	t.equal(vs.close(), nil, "close vs")
+
+	// Simulate crash snapshot and reopen!
+	snap := fs.crash_snapshot()
+	vs2 := new_version_set(snap, "/db")
+	is_new2, err := vs2.recover(false)
+	t.equal(err, nil, "reopen recover")
+	t.assert(!is_new2, "existing db")
+	t.equal(vs2.log_num, u64(5), "log_num preserved")
+	t.equal(vs2.last_seq, u64(42), "last_seq preserved")
+	t.equal(len(vs2.current.levels[0]), 1, "L0 file count")
+	t.equal(len(vs2.current.levels[1]), 1, "L1 file count")
+	t.assert(bytes.equal(vs2.current.levels[0][0].smallest, []u8("a")), "f1 smallest")
+	t.assert(vs2.current.levels[1][0].largest_exclusive, "f2 largest_exclusive")
+	t.assert(vs2.current.levels[1][0].has_rangedel, "f2 has_rangedel")
+	t.equal(vs2.close(), nil, "close vs2")
+}
+
+fn test_split_rangedels_at(t *testing.T) void {
+	spans := []RangeTombstone{
+		{start: []u8("a"), end: []u8("c"), seq: 10},
+		{start: []u8("b"), end: []u8("f"), seq: 20},
+		{start: []u8("e"), end: []u8("z"), seq: 30},
+	}
+	left, right := split_rangedels_at(spans, []u8("d"))
+	t.equal(len(left), 2, "left has [a,c) and [b,d)")
+	t.assert(bytes.equal(left[1].start, []u8("b")), "clipped left start")
+	t.assert(bytes.equal(left[1].end, []u8("d")), "clipped left end")
+	t.equal(len(right), 2, "right has [d,f) and [e,z)")
+	t.assert(bytes.equal(right[0].start, []u8("d")), "clipped right start")
+	t.assert(bytes.equal(right[0].end, []u8("f")), "clipped right end")
+}

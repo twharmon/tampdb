@@ -1,0 +1,156 @@
+import (
+	"bytes"
+	"encoding/binary"
+)
+
+const batch_header_size i64 = 12 // base_seq (u64) + count (u32)
+
+// An atomic batch of writes (sets, deletes, and range deletes) applied together.
+pub type WriteBatch struct {
+	data  []u8
+	count u32
+}
+
+// Creates a new empty WriteBatch.
+pub fn new_batch() *WriteBatch {
+	buf := make([]u8, batch_header_size, 128)
+	return &WriteBatch{data: buf, count: 0}
+}
+
+// Resets the batch for reuse while keeping its backing buffer.
+pub fn (b *WriteBatch) reset() void {
+	if len(b.data) < batch_header_size {
+		b.data = make([]u8, batch_header_size, 128)
+	} else {
+		b.data = b.data[:batch_header_size]
+		for i := 0; i < batch_header_size; i++ {
+			b.data[i] = 0
+		}
+	}
+	b.count = 0
+}
+
+// Returns the number of mutations queued in the batch.
+pub fn (b *WriteBatch) len() i64 {
+	return i64(b.count)
+}
+
+// Returns the approximate encoded byte size of the batch.
+pub fn (b *WriteBatch) byte_size() i64 {
+	return len(b.data)
+}
+
+fn (b *WriteBatch) ensure_header() void {
+	if len(b.data) < batch_header_size {
+		b.data = make([]u8, batch_header_size, 128)
+	}
+}
+
+// Queues a key/value put in the batch.
+pub fn (b *WriteBatch) set(key []u8, val []u8) void {
+	b.ensure_header()
+	b.data = append(b.data, u8(KeyKind.put))
+	b.data = binary.append_uvarint(b.data, u64(len(key)))
+	b.data = append(b.data, ...key)
+	b.data = binary.append_uvarint(b.data, u64(len(val)))
+	b.data = append(b.data, ...val)
+	b.count++
+}
+
+// Queues a point deletion of key in the batch.
+pub fn (b *WriteBatch) delete(key []u8) void {
+	b.ensure_header()
+	b.data = append(b.data, u8(KeyKind.delete))
+	b.data = binary.append_uvarint(b.data, u64(len(key)))
+	b.data = append(b.data, ...key)
+	b.count++
+}
+
+// Queues a half-open range deletion [start, end) in the batch.
+// No-op if start >= end.
+pub fn (b *WriteBatch) delete_range(start []u8, end []u8) void {
+	if bytes.compare(start, end) >= 0 {
+		return
+	}
+	b.ensure_header()
+	b.data = append(b.data, u8(KeyKind.range_delete))
+	b.data = binary.append_uvarint(b.data, u64(len(start)))
+	b.data = append(b.data, ...start)
+	b.data = binary.append_uvarint(b.data, u64(len(end)))
+	b.data = append(b.data, ...end)
+	b.count++
+}
+
+// Writes base_seq and count into the header and returns the raw serialized bytes.
+fn (b *WriteBatch) encode(base_seq u64) []u8 {
+	b.ensure_header()
+	binary.little_endian().put_u64(b.data[0:8], base_seq)
+	binary.little_endian().put_u32(b.data[8:12], b.count)
+	return b.data
+}
+
+// Appends all operations from other into b (used by WAL group commit).
+fn (b *WriteBatch) append_batch(other *WriteBatch) void {
+	if other == nil || other.count == 0 {
+		return
+	}
+	b.ensure_header()
+	b.data = append(b.data, ...other.data[batch_header_size:])
+	b.count += other.count
+}
+
+fn batch_header(raw []u8) (u64, u32, error) {
+	if len(raw) < batch_header_size {
+		return 0, 0, err_corrupt()
+	}
+	base_seq := binary.little_endian().u64(raw[0:8])
+	count := binary.little_endian().u32(raw[8:12])
+	return base_seq, count, nil
+}
+
+// Iterates over all operations encoded in raw, invoking on_op with each
+// (seq, kind, key, val). For range_delete, val holds the exclusive end key.
+fn decode_batch(raw []u8, on_op fn(u64, KeyKind, []u8, []u8) error) (u64, u32, error) {
+	base_seq, count, err := batch_header(raw)
+	if err != nil {
+		return 0, 0, err
+	}
+	pos := batch_header_size
+	var seen u32 = 0
+	for pos < len(raw) {
+		kind, ok := enum_from<KeyKind>(raw[pos])
+		if !ok {
+			return 0, 0, err_corrupt()
+		}
+		pos++
+
+		klen, kn := binary.uvarint(raw[pos:])
+		if kn <= 0 || pos + kn + i64(klen) > len(raw) {
+			return 0, 0, err_corrupt()
+		}
+		pos += kn
+		key := raw[pos:pos + i64(klen)]
+		pos += i64(klen)
+
+		var val []u8
+		if kind == KeyKind.put || kind == KeyKind.range_delete || kind == KeyKind.put_blob {
+			vlen, vn := binary.uvarint(raw[pos:])
+			if vn <= 0 || pos + vn + i64(vlen) > len(raw) {
+				return 0, 0, err_corrupt()
+			}
+			pos += vn
+			val = raw[pos:pos + i64(vlen)]
+			pos += i64(vlen)
+		} else if kind != KeyKind.delete {
+			return 0, 0, err_corrupt()
+		}
+
+		seq := base_seq + u64(seen)
+		try on_op(seq, kind, key, val)
+		seen++
+	}
+	if seen != count {
+		return 0, 0, err_corrupt()
+	}
+	return base_seq, count, nil
+}

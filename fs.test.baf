@@ -1,0 +1,53 @@
+import (
+	"bytes"
+	"errors"
+	"testing"
+)
+
+fn test_memfs_crash_snapshot(t *testing.T) void {
+	fs := new_mem_fs()
+	t.equal(fs.mkdir_all("/db"), nil, "mkdir")
+
+	// Synced file survives crash.
+	f1, err := fs.create("/db/a.sst")
+	t.equal(err, nil, "create a")
+	t.equal(f1.write([]u8("hello")), nil, "write a")
+	t.equal(f1.sync(), nil, "sync a")
+	t.equal(f1.close(), nil, "close a")
+	t.equal(fs.sync_dir("/db"), nil, "sync dir")
+
+	// Unsynced file disappears on crash.
+	f2, err := fs.create("/db/b.sst")
+	t.equal(err, nil, "create b")
+	t.equal(f2.write([]u8("unsynced")), nil, "write b")
+	t.equal(f2.close(), nil, "close b")
+
+	// Lock exclusivity.
+	lk, err := fs.lock("/db/LOCK")
+	t.equal(err, nil, "first lock")
+	_, err2 := fs.lock("/db/LOCK")
+	t.assert(errors.is(err2, err_locked()), "second lock fails with err_locked")
+	t.equal(lk.unlock(), nil, "unlock")
+
+	snap := fs.crash_snapshot()
+	t.assert(snap.exists("/db/a.sst"), "a.sst survives")
+	t.assert(!snap.exists("/db/b.sst"), "b.sst lost on crash")
+	data, err := read_all_fs(snap, "/db/a.sst")
+	t.equal(err, nil, "read a.sst")
+	t.assert(bytes.equal(data, []u8("hello")), "a.sst content intact")
+}
+
+fn test_osfs_roundtrip(t *testing.T) void {
+	dir := t.temp_dir()
+	fs := os_fs()
+	t.equal(write_file_atomic_fs(fs, dir, "CURRENT", []u8("MANIFEST-000001\n")), nil, "atomic write")
+	data, err := read_all_fs(fs, dir + "/CURRENT")
+	t.equal(err, nil, "read CURRENT")
+	t.assert(bytes.equal(data, []u8("MANIFEST-000001\n")), "CURRENT matches")
+
+	lk, err := fs.lock(dir + "/LOCK")
+	t.equal(err, nil, "lock")
+	_, err2 := fs.lock(dir + "/LOCK")
+	t.assert(errors.is(err2, err_locked()), "double lock fails")
+	t.equal(lk.unlock(), nil, "unlock")
+}

@@ -1,0 +1,121 @@
+import (
+	"bytes"
+	"errors"
+	"io"
+	"testing"
+)
+
+fn test_framed_log_small_and_multiblock(t *testing.T) void {
+	fs := new_mem_fs()
+	t.equal(fs.mkdir_all("/db"), nil, "mkdir")
+
+	wf, err := fs.create("/db/000001.wal")
+	t.equal(err, nil, "create wal")
+	w := new_log_writer(wf)
+
+	// Mix empty, tiny, block-boundary, and multi-block payloads.
+	big := make([]u8, 100000)
+	for i := 0; i < len(big); i++ {
+		big[i] = u8((i * 31) & 0xff)
+	}
+	payloads := [][]u8{
+		[]u8{},
+		[]u8("hello"),
+		make([]u8, 32750),
+		[]u8("after boundary"),
+		big,
+		[]u8("tail"),
+	}
+	for i := 0; i < len(payloads[2]); i++ {
+		payloads[2][i] = u8(i & 0xff)
+	}
+
+	for _, p := range payloads {
+		t.equal(w.write_record(p), nil, "write record")
+	}
+	t.equal(w.sync(), nil, "sync")
+	t.equal(w.close(), nil, "close")
+
+	rf, err := fs.open("/db/000001.wal")
+	t.equal(err, nil, "open wal")
+	r, err := new_log_reader(rf, true)
+	t.equal(err, nil, "new reader")
+
+	for i, want := range payloads {
+		got, rerr := r.next()
+		t.equal(rerr, nil, "read record")
+		t.assert(bytes.equal(got, want), "payload matches")
+		_ = i
+	}
+	_, eof := r.next()
+	t.assert(errors.is(eof, io.eof()), "reaches EOF")
+	t.equal(rf.close(), nil, "close reader")
+}
+
+fn test_framed_log_torn_tail_recovery(t *testing.T) void {
+	fs := new_mem_fs()
+	t.equal(fs.mkdir_all("/db"), nil, "mkdir")
+	wf, err := fs.create("/db/000001.wal")
+	t.equal(err, nil, "create")
+	w := new_log_writer(wf)
+
+	t.equal(w.write_record([]u8("rec1")), nil, "rec1")
+	t.equal(w.write_record([]u8("rec2")), nil, "rec2")
+	t.equal(w.sync(), nil, "sync")
+	t.equal(fs.sync_dir("/db"), nil, "sync dir")
+
+	// Unsynced third record — simulate torn tail after crash.
+	t.equal(w.write_record([]u8("rec3-will-be-torn-mid-frame")), nil, "rec3")
+
+	snap := fs.crash_snapshot_with_torn_tail("/db/000001.wal", 10)
+	rf, err := snap.open("/db/000001.wal")
+	t.equal(err, nil, "open snap")
+
+	// Non-strict mode recovers rec1 and rec2 cleanly and stops at torn tail.
+	r, err := new_log_reader(rf, false)
+	t.equal(err, nil, "reader")
+	g1, err := r.next()
+	t.equal(err, nil, "g1")
+	t.assert(bytes.equal(g1, []u8("rec1")), "rec1")
+	g2, err := r.next()
+	t.equal(err, nil, "g2")
+	t.assert(bytes.equal(g2, []u8("rec2")), "rec2")
+	_, eof := r.next()
+	t.assert(errors.is(eof, io.eof()), "clean eof after torn tail")
+
+	// Strict mode reports corruption.
+	r2, err := new_log_reader(rf, true)
+	t.equal(err, nil, "strict reader")
+	_, _ = r2.next()
+	_, _ = r2.next()
+	_, cerr := r2.next()
+	t.assert(errors.is(cerr, err_corrupt()), "strict detects torn tail")
+	_ = rf.close()
+}
+
+fn test_write_batch_roundtrip(t *testing.T) void {
+	b := new_batch()
+	b.set([]u8("k1"), []u8("v1"))
+	b.delete([]u8("k2"))
+	b.delete_range([]u8("a"), []u8("z"))
+	b.delete_range([]u8("z"), []u8("a")) // ignored
+	t.equal(b.len(), 3, "count")
+
+	raw := b.encode(100)
+	var seqs []u64
+	var kinds []KeyKind
+	base, count, err := decode_batch(raw, (seq u64, kind KeyKind, k []u8, v []u8) error => {
+		seqs = append(seqs, seq)
+		kinds = append(kinds, kind)
+		return nil
+	})
+	t.equal(err, nil, "decode batch")
+	t.equal(base, u64(100), "base_seq")
+	t.equal(count, u32(3), "count")
+	t.equal(len(seqs), 3, "3 ops")
+	t.equal(seqs[0], u64(100), "seq 0")
+	t.equal(seqs[2], u64(102), "seq 2")
+	t.equal(kinds[0], KeyKind.put, "kind 0")
+	t.equal(kinds[1], KeyKind.delete, "kind 1")
+	t.equal(kinds[2], KeyKind.range_delete, "kind 2")
+}

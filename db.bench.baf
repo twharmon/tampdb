@@ -1,0 +1,58 @@
+import (
+	"bench"
+	"fmt"
+)
+
+fn bench_memfs_point_get(b *bench.B) void {
+	fs := new_mem_fs()
+	opts := Options{fs: fs, compression: Compression.none}
+	db, err := open("/bench", opts)
+	if err != nil {
+		panic(err.error())
+	}
+	defer db.close()
+
+	n := 2000
+	keys := make([][]u8, n)
+	val := make([]u8, 64)
+	for i := 0; i < n; i++ {
+		keys[i] = []u8(fmt.sprintf("key-%08d", i))
+		if err := db.set(keys[i], val); err != nil {
+			panic(err.error())
+		}
+	}
+	if err := db.flush(); err != nil {
+		panic(err.error())
+	}
+
+	b.reset_timer()
+	for i := 0; i < b.n; i++ {
+		_, gerr := db.get(keys[i % n])
+		if gerr != nil {
+			panic(gerr.error())
+		}
+	}
+}
+
+fn bench_memfs_seq_write(b *bench.B) void {
+	fs := new_mem_fs()
+	opts := Options{fs: fs, memtable_size: 4 * 1024 * 1024, compression: Compression.none}
+	db, err := open("/bench_w", opts)
+	if err != nil {
+		panic(err.error())
+	}
+	defer db.close()
+
+	val := make([]u8, 64)
+	keys := make([][]u8, 1024)
+	for i := 0; i < len(keys); i++ {
+		keys[i] = []u8(fmt.sprintf("key-%08d", i))
+	}
+
+	b.reset_timer()
+	for i := 0; i < b.n; i++ {
+		if err := db.set(keys[i & 1023], val); err != nil {
+			panic(err.error())
+		}
+	}
+}

@@ -1,0 +1,135 @@
+import (
+	"encoding/binary"
+)
+
+const filter_type_none u8 = 0
+const filter_type_blocked_bloom u8 = 1
+const filter_type_ribbon_reserved u8 = 2
+
+const bloom_block_bytes i64 = 64 // 512 bits = 1 CPU cache line
+const bloom_header_bytes i64 = 6 // tag(1) + num_blocks(4) + num_probes(1)
+
+// Fast 64-bit hash (Murmur3/SplitMix-inspired avalanche) for Bloom keys.
+fn bloom_hash64(data []u8) u64 {
+	var h u64 = 0x9e3779b97f4a7c15 ^ (u64(len(data)) * 0xbf58476d1ce4e5b9)
+	i := 0
+	for i + 8 <= len(data) {
+		k := binary.little_endian().u64(data[i:i + 8])
+		k *= 0xbf58476d1ce4e5b9
+		k = (k << 31) | (k >> 33)
+		k *= 0x94d049bb133111eb
+		h = h ^ k
+		h = ((h << 27) | (h >> 37)) * 5 + 0x52dce729
+		i += 8
+	}
+	var tail u64 = 0
+	for shift := u64(0); i < len(data); i++ {
+		tail = tail | (u64(data[i]) << shift)
+		shift += 8
+	}
+	if tail != 0 {
+		tail *= 0xbf58476d1ce4e5b9
+		tail = (tail << 31) | (tail >> 33)
+		tail *= 0x94d049bb133111eb
+		h = h ^ tail
+	}
+	h = h ^ (h >> 30)
+	h *= 0xbf58476d1ce4e5b9
+	h = h ^ (h >> 27)
+	h *= 0x94d049bb133111eb
+	return h ^ (h >> 31)
+}
+
+// Accumulates user-key hashes and builds a 64-byte cache-line blocked Bloom filter.
+type BloomBuilder struct {
+	bits_per_key i64
+	hashes       []u64
+}
+
+fn new_bloom_builder(bits_per_key i64) *BloomBuilder {
+	return &BloomBuilder{
+		bits_per_key: bits_per_key,
+		hashes: make([]u64, 0, 256),
+	}
+}
+
+fn (b *BloomBuilder) add(user_key []u8) void {
+	if b.bits_per_key <= 0 {
+		return
+	}
+	b.hashes = append(b.hashes, bloom_hash64(user_key))
+}
+
+fn (b *BloomBuilder) finish() []u8 {
+	if b.bits_per_key <= 0 || len(b.hashes) == 0 {
+		return nil
+	}
+	n := len(b.hashes)
+	num_blocks := (n * b.bits_per_key + 511) / 512
+	if num_blocks < 1 {
+		num_blocks = 1
+	}
+
+	// Optimal probe count k ≈ bits_per_key * ln(2), clamped to [1, 12].
+	probes := (b.bits_per_key * 69) / 100
+	if probes < 1 {
+		probes = 1
+	}
+	if probes > 12 {
+		probes = 12
+	}
+
+	out := make([]u8, bloom_header_bytes + num_blocks * bloom_block_bytes)
+	out[0] = filter_type_blocked_bloom
+	binary.little_endian().put_u32(out[1:5], u32(num_blocks))
+	out[5] = u8(probes)
+
+	nb := u64(num_blocks)
+	for _, h := range b.hashes {
+		h1 := u32(h)
+		h2 := u32(h >> 32) | 1
+		block_idx := i64((u64(h1) * nb) >> 32)
+		base := bloom_header_bytes + block_idx * bloom_block_bytes
+		acc := h1
+		for p := 0; p < probes; p++ {
+			bit := i64(acc & 511)
+			out[base + (bit >> 3)] = out[base + (bit >> 3)] | (u8(1) << u8(bit & 7))
+			acc += h2
+		}
+	}
+	return out
+}
+
+// Checks whether user_key may be present in an encoded filter block.
+// Returns true if filter is empty or key matches all probes.
+fn bloom_may_contain(filter []u8, user_key []u8) bool {
+	if len(filter) == 0 {
+		return true
+	}
+	if len(filter) < bloom_header_bytes {
+		return true
+	}
+	if filter[0] != filter_type_blocked_bloom {
+		return true
+	}
+	num_blocks := i64(binary.little_endian().u32(filter[1:5]))
+	probes := i64(filter[5])
+	if num_blocks <= 0 || probes <= 0 || len(filter) != bloom_header_bytes + num_blocks * bloom_block_bytes {
+		return true
+	}
+
+	h := bloom_hash64(user_key)
+	h1 := u32(h)
+	h2 := u32(h >> 32) | 1
+	block_idx := i64((u64(h1) * u64(num_blocks)) >> 32)
+	base := bloom_header_bytes + block_idx * bloom_block_bytes
+	acc := h1
+	for p := 0; p < probes; p++ {
+		bit := i64(acc & 511)
+		if (filter[base + (bit >> 3)] & (u8(1) << u8(bit & 7))) == 0 {
+			return false
+		}
+		acc += h2
+	}
+	return true
+}

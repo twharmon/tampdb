@@ -1,0 +1,1282 @@
+import (
+	"atomic"
+	"bytes"
+	"errors"
+	"io"
+	"iter"
+	"path/filepath"
+	"slices"
+	"sync"
+	"task"
+	"time"
+)
+
+// Configuration for opening a tampdb database.
+// The zero value `Options{}` is valid and uses sensible defaults.
+pub type Options struct {
+	// Target active memtable size before rotation/flush. Default: 64 MiB.
+	pub memtable_size    i64
+	// Uncompressed SST data block size. Default: 4 KiB.
+	pub block_size       i64
+	// Off-heap block cache capacity in bytes. Default: 64 MiB.
+	pub cache_size       i64
+	// Blocked Bloom filter bits per key (ignored if disable_bloom is true). Default: 10.
+	pub bloom_bits       i64
+	// Disables Bloom filters on newly written SSTs.
+	pub disable_bloom    bool
+	// Block compression for L2+ SSTs (default: zstd when zero? Use Compression.zstd explicitly or none).
+	pub compression      Compression
+	// Target SST file size during compaction. Default: 16 MiB.
+	pub target_file_size i64
+	// Base target size for L1 in dynamic leveled compaction. Default: 64 MiB.
+	pub base_level_bytes i64
+	// Max in-memory tables (1 active + immutable queue) before stalling writes. Default: 4.
+	pub max_memtables    i64
+	// Maximum open SST file descriptors in TableCache. Default: 256.
+	pub max_open_files   i64
+	// Default durability for set/delete/delete_range (always overridable in apply).
+	pub sync_writes      bool
+	// If true, open() fails instead of creating a new database when missing.
+	pub error_if_missing bool
+	// If true, open() fails if a database already exists at path.
+	pub error_if_exists  bool
+	// If true, recovery fails on torn/corrupt WAL tail instead of stopping cleanly.
+	pub strict_recovery  bool
+	// Custom filesystem implementation (nil uses the OS filesystem).
+	pub fs               FS
+}
+
+// Returns recommended production defaults (with zstd compression enabled for L2+).
+pub fn default_options() Options {
+	return Options{
+		memtable_size: 64 * 1024 * 1024,
+		block_size: 4096,
+		cache_size: 64 * 1024 * 1024,
+		bloom_bits: 10,
+		compression: Compression.zstd,
+		target_file_size: 16 * 1024 * 1024,
+		base_level_bytes: 64 * 1024 * 1024,
+		max_memtables: 4,
+		max_open_files: 256,
+	}
+}
+
+fn normalize_options(opts Options) Options {
+	if opts.memtable_size <= 0 {
+		opts.memtable_size = 64 * 1024 * 1024
+	}
+	if opts.block_size <= 0 {
+		opts.block_size = 4096
+	}
+	if opts.cache_size <= 0 {
+		opts.cache_size = 64 * 1024 * 1024
+	}
+	if opts.disable_bloom {
+		opts.bloom_bits = 0
+	} else if opts.bloom_bits <= 0 {
+		opts.bloom_bits = 10
+	}
+	if opts.target_file_size <= 0 {
+		opts.target_file_size = 16 * 1024 * 1024
+	}
+	if opts.base_level_bytes <= 0 {
+		opts.base_level_bytes = 64 * 1024 * 1024
+	}
+	if opts.max_memtables < 2 {
+		opts.max_memtables = 4
+	}
+	if opts.max_open_files <= 0 {
+		opts.max_open_files = 256
+	}
+	if opts.fs == nil {
+		opts.fs = os_fs()
+	}
+	return opts
+}
+
+// Point-in-time diagnostic metrics for a DB instance.
+pub type Stats struct {
+	pub level_files  [num_levels]i64
+	pub level_bytes  [num_levels]i64
+	pub mem_bytes    i64
+	pub imm_count    i64
+	pub cache_hits   i64
+	pub cache_misses i64
+	pub cache_bytes  i64
+	pub flushes      i64
+	pub compactions  i64
+	pub snapshots    i64
+}
+
+// Point-in-time MVCC snapshot. Must be closed when no longer needed.
+pub type Snapshot struct {
+	db     *DB
+	seq    u64
+	closed bool
+}
+
+type WriteReq struct {
+	batch    *WriteBatch
+	sync     bool
+	notify   *task.Channel<i32>
+	finished bool
+	err      error
+}
+
+// Embedded LSM-tree key-value database. Safe for concurrent use across tasks.
+pub type DB struct {
+	dir   str
+	opts  Options
+	fs    FS
+	lock  FileLock
+	cache *BlockCache
+	tc    *TableCache
+	vset  *VersionSet
+
+	// Guards version pointer, memtable list, snapshots, obsolete files, and scheduling flags.
+	mu            sync.Mutex
+	mem           *MemTable
+	imms          []*MemTable // oldest at index 0, newest at end
+	snapshots     []u64 // active snapshot sequence numbers
+	closed        bool
+	bg_running    bool
+	bg_err        error
+	flushing      bool
+	compacting    bool
+	flushes_done  i64
+	compacts_done i64
+
+	// WAL and group-commit writer state.
+	write_mu            sync.Mutex
+	write_leader_active bool
+	write_queue         []*WriteReq
+	wal                 *LogWriter
+	wal_num             u64
+	next_seq            u64
+	visible_seq         atomic.U64
+
+	// Background coordination (active when start_background is used).
+	flush_ch   *task.Channel<i32>
+	compact_ch *task.Channel<i32>
+	stall_ch   *task.Channel<i32>
+	bg_wg      sync.WaitGroup
+}
+
+// Opens or creates a tampdb database at dir.
+pub fn open(dir str, opts Options) (*DB, error) {
+	opts = normalize_options(opts)
+	fs := opts.fs
+
+	if opts.error_if_exists && fs.exists(current_filename(dir)) {
+		return nil, errors.new("tampdb: database already exists")
+	}
+	if opts.error_if_missing && !fs.exists(current_filename(dir)) {
+		return nil, errors.new("tampdb: database does not exist")
+	}
+
+	try fs.mkdir_all(dir)
+	lock := try fs.lock(lock_filename(dir))
+
+	cache := new_block_cache(opts.cache_size)
+	tc := new_table_cache(fs, dir, cache, opts.max_open_files)
+	vset := new_version_set(fs, dir)
+
+	_, err := vset.recover(!opts.error_if_missing)
+	if err != nil {
+		tc.close()
+		cache.close()
+		_ = lock.unlock()
+		return nil, err
+	}
+
+	db := &DB{
+		dir: dir,
+		opts: opts,
+		fs: fs,
+		lock: lock,
+		cache: cache,
+		tc: tc,
+		vset: vset,
+		flush_ch: task.channel<i32>(1),
+		compact_ch: task.channel<i32>(1),
+		stall_ch: task.channel<i32>(1),
+	}
+
+	// Replay any WAL files with number >= vset.log_num.
+	if err := db.recover_wals(); err != nil {
+		_ = vset.close()
+		tc.close()
+		cache.close()
+		_ = lock.unlock()
+		return nil, err
+	}
+
+	// Allocate active WAL and memtable.
+	wal_num := vset.alloc_file_num()
+	wal_file, err := fs.create(wal_filename(dir, wal_num))
+	if err != nil {
+		_ = vset.close()
+		tc.close()
+		cache.close()
+		_ = lock.unlock()
+		return nil, err
+	}
+	if err := fs.sync_dir(dir); err != nil {
+		_ = wal_file.close()
+		_ = vset.close()
+		tc.close()
+		cache.close()
+		_ = lock.unlock()
+		return nil, err
+	}
+
+	db.wal_num = wal_num
+	db.wal = new_log_writer(wal_file)
+	db.mem = new_memtable(wal_num)
+	db.next_seq = vset.last_seq + 1
+	db.visible_seq.store(vset.last_seq)
+
+	// Record new log_num in MANIFEST so older replayed WALs become obsolete.
+	init_edit := VersionEdit{
+		has_log_num: true,
+		log_num: wal_num,
+		has_next_file_num: true,
+		next_file_num: vset.next_file_num,
+		has_last_seq: true,
+		last_seq: vset.last_seq,
+	}
+	if err := vset.log_and_apply(&init_edit); err != nil {
+		_ = db.wal.close()
+		_ = vset.close()
+		tc.close()
+		cache.close()
+		_ = lock.unlock()
+		return nil, err
+	}
+
+	// Clean up orphan files left by earlier crashes or replayed WALs.
+	db.cleanup_orphans()
+	return db, nil
+}
+
+// Starts background flush and compaction workers owned by scope.
+// Optional: without this call, flushes and compactions run synchronously inline.
+pub fn (db *DB) start_background(scope task.Scope) void {
+	db.mu.lock()
+	if db.closed || db.bg_running {
+		db.mu.unlock()
+		return
+	}
+	db.bg_running = true
+	db.bg_wg.add(2)
+	db.mu.unlock()
+
+	scope.spawn(() error => {
+		defer db.bg_wg.done()
+		db.flush_worker()
+		return nil
+	})
+	scope.spawn(() error => {
+		defer db.bg_wg.done()
+		db.compaction_worker()
+		return nil
+	})
+}
+
+fn (db *DB) signal_flush() void {
+	_, _ = db.flush_ch.try_send(1)
+}
+
+fn (db *DB) signal_compact() void {
+	_, _ = db.compact_ch.try_send(1)
+}
+
+fn (db *DB) signal_stall_waiters() void {
+	_, _ = db.stall_ch.try_send(1)
+}
+
+fn (db *DB) flush_worker() void {
+	for {
+		_, err := db.flush_ch.recv()
+		if err != nil {
+			return
+		}
+		for {
+			db.mu.lock()
+			if db.closed || len(db.imms) == 0 {
+				db.mu.unlock()
+				break
+			}
+			db.mu.unlock()
+			if ferr := db.flush_one_imm(); ferr != nil {
+				db.record_bg_err(ferr)
+				return
+			}
+		}
+	}
+}
+
+fn (db *DB) compaction_worker() void {
+	for {
+		_, err := db.compact_ch.recv()
+		if err != nil {
+			return
+		}
+		for {
+			db.mu.lock()
+			if db.closed {
+				db.mu.unlock()
+				return
+			}
+			c := pick_compaction(db.vset.current, db.opts.base_level_bytes)
+			db.mu.unlock()
+			if c == nil {
+				break
+			}
+			if cerr := db.run_compaction_step(c); cerr != nil {
+				db.record_bg_err(cerr)
+				return
+			}
+		}
+	}
+}
+
+fn (db *DB) record_bg_err(err error) void {
+	db.mu.lock()
+	if db.bg_err == nil {
+		db.bg_err = err
+	}
+	db.mu.unlock()
+	db.signal_stall_waiters()
+}
+
+// Closes the database, waiting for any background tasks and releasing the lock and off-heap cache.
+pub fn (db *DB) close() error {
+	db.mu.lock()
+	if db.closed {
+		db.mu.unlock()
+		return nil
+	}
+	db.closed = true
+	db.mu.unlock()
+
+	db.flush_ch.close()
+	db.compact_ch.close()
+	db.stall_ch.close()
+	db.bg_wg.wait()
+
+	var first_err error
+	db.write_mu.lock()
+	if db.wal != nil {
+		if err := db.wal.sync(); err != nil && first_err == nil {
+			first_err = err
+		}
+		if err := db.wal.close(); err != nil && first_err == nil {
+			first_err = err
+		}
+		db.wal = nil
+	}
+	db.write_mu.unlock()
+
+	db.mu.lock()
+	if db.vset != nil {
+		if err := db.vset.close(); err != nil && first_err == nil {
+			first_err = err
+		}
+	}
+	db.mu.unlock()
+
+	if db.tc != nil {
+		db.tc.close()
+	}
+	if db.cache != nil {
+		db.cache.close()
+	}
+	if db.lock != nil {
+		if err := db.lock.unlock(); err != nil && first_err == nil {
+			first_err = err
+		}
+		db.lock = nil
+	}
+	return first_err
+}
+
+// --- Recovery ---
+
+fn (db *DB) recover_wals() error {
+	names := try db.fs.list(db.dir)
+	var wal_nums []u64
+	for _, name := range names {
+		if num, ok := parse_numbered_file(name, ".wal"); ok {
+			if num >= db.vset.log_num {
+				wal_nums = append(wal_nums, num)
+			}
+		}
+	}
+	if len(wal_nums) == 0 {
+		return nil
+	}
+	slices.sort(wal_nums)
+
+	rec_mem := new_memtable(wal_nums[0])
+	max_seq := db.vset.last_seq
+
+	for _, wnum := range wal_nums {
+		if wnum >= db.vset.next_file_num {
+			db.vset.next_file_num = wnum + 1
+		}
+		rf := try db.fs.open(wal_filename(db.dir, wnum))
+		lr, err := new_log_reader(rf, db.opts.strict_recovery)
+		if err != nil {
+			_ = rf.close()
+			return err
+		}
+		for {
+			rec, rerr := lr.next()
+			if rerr != nil {
+				if errors.is(rerr, io.eof()) {
+					break
+				}
+				_ = rf.close()
+				return rerr
+			}
+			_, _, derr := decode_batch(rec, (seq u64, kind KeyKind, k []u8, v []u8) error => {
+				if seq > db.vset.last_seq {
+					rec_mem.put_internal(k, seq, kind, v)
+					if seq > max_seq {
+						max_seq = seq
+					}
+				}
+				return nil
+			})
+			if derr != nil {
+				_ = rf.close()
+				if !db.opts.strict_recovery {
+					break
+				}
+				return derr
+			}
+
+			if rec_mem.approx_size() >= db.opts.memtable_size {
+				if err := db.flush_memtable_direct(rec_mem, max_seq, wnum); err != nil {
+					_ = rf.close()
+					return err
+				}
+				rec_mem = new_memtable(wnum)
+			}
+		}
+		_ = rf.close()
+	}
+
+	if rec_mem.count() > 0 {
+		try db.flush_memtable_direct(rec_mem, max_seq, wal_nums[len(wal_nums) - 1])
+	}
+	if max_seq > db.vset.last_seq {
+		db.vset.last_seq = max_seq
+	}
+	return nil
+}
+
+fn (db *DB) flush_memtable_direct(mem *MemTable, last_seq u64, log_num u64) error {
+	fnum := db.vset.alloc_file_num()
+	meta := try db.write_memtable_to_sst(mem, fnum)
+	if meta == nil {
+		return nil
+	}
+	edit := VersionEdit{
+		has_log_num: true,
+		log_num: log_num,
+		has_last_seq: true,
+		last_seq: last_seq,
+		added: []*FileMeta{meta},
+	}
+	return db.vset.log_and_apply(&edit)
+}
+
+fn (db *DB) cleanup_orphans() void {
+	names, err := db.fs.list(db.dir)
+	if err != nil {
+		return
+	}
+	live_ssts := db.vset.current.live_file_set()
+	for _, name := range names {
+		if strings_has_suffix(name, ".tmp") {
+			_ = db.fs.remove(filepath.join(db.dir, name))
+			continue
+		}
+		if num, ok := parse_numbered_file(name, ".sst"); ok {
+			if !live_ssts[num] {
+				_ = db.fs.remove(filepath.join(db.dir, name))
+			}
+			continue
+		}
+		if num, ok := parse_numbered_file(name, ".wal"); ok {
+			if num < db.vset.log_num {
+				_ = db.fs.remove(filepath.join(db.dir, name))
+			}
+			continue
+		}
+		if num, ok := parse_manifest_file(name); ok {
+			if num != db.vset.manifest_num {
+				_ = db.fs.remove(filepath.join(db.dir, name))
+			}
+		}
+	}
+}
+
+fn strings_has_suffix(s str, suffix str) bool {
+	return has_suffix(s, suffix)
+}
+
+// --- Public Write API ---
+
+// Sets key to val using the DB's default sync_writes setting.
+pub fn (db *DB) set(key []u8, val []u8) error {
+	b := new_batch()
+	b.set(key, val)
+	return db.apply(b, db.opts.sync_writes)
+}
+
+// Deletes key using the DB's default sync_writes setting.
+pub fn (db *DB) delete(key []u8) error {
+	b := new_batch()
+	b.delete(key)
+	return db.apply(b, db.opts.sync_writes)
+}
+
+// Deletes all keys in half-open range [start, end).
+pub fn (db *DB) delete_range(start []u8, end []u8) error {
+	if bytes.compare(start, end) >= 0 {
+		return nil
+	}
+	b := new_batch()
+	b.delete_range(start, end)
+	return db.apply(b, db.opts.sync_writes)
+}
+
+// Applies batch atomically. When sync is true, waits until the WAL is fdatasync'd.
+// Concurrent callers automatically share a single group-commit WAL write & sync.
+pub fn (db *DB) apply(batch *WriteBatch, sync bool) error {
+	if batch == nil || batch.len() == 0 {
+		return nil
+	}
+
+	req := &WriteReq{
+		batch: batch,
+		sync: sync,
+		notify: task.channel<i32>(1),
+	}
+
+	db.write_mu.lock()
+	db.write_queue = append(db.write_queue, req)
+	for db.write_leader_active && !req.finished {
+		db.write_mu.unlock()
+		_, _ = req.notify.recv()
+		db.write_mu.lock()
+	}
+	if req.finished {
+		err := req.err
+		db.write_mu.unlock()
+		return err
+	}
+
+	// Become group-commit leader and drain queued writers.
+	db.write_leader_active = true
+	group := db.write_queue
+	db.write_queue = nil
+	db.write_mu.unlock()
+
+	commit_err := db.commit_group(group)
+
+	// Publish result to every writer in the group and wake next queued leader if any.
+	db.write_mu.lock()
+	db.write_leader_active = false
+	for _, r := range group {
+		r.err = commit_err
+		r.finished = true
+		if r != req {
+			_, _ = r.notify.try_send(1)
+		}
+	}
+	if len(db.write_queue) > 0 {
+		_, _ = db.write_queue[0].notify.try_send(1)
+	}
+	db.write_mu.unlock()
+
+	return commit_err
+}
+
+fn (db *DB) commit_group(group []*WriteReq) error {
+	// Ensure room in active memtable + handle backpressure.
+	try db.make_room_for_write()
+
+	// Combine batches into a single WAL record.
+	need_sync := false
+	combined := new_batch()
+	for _, r := range group {
+		if r.sync {
+			need_sync = true
+		}
+		combined.append_batch(r.batch)
+	}
+
+	base_seq := db.next_seq
+	raw := combined.encode(base_seq)
+
+	if err := db.wal.write_record(raw); err != nil {
+		return err
+	}
+	if need_sync {
+		if err := db.wal.sync(); err != nil {
+			return err
+		}
+	}
+
+	// Apply to active memtable before advancing visible_seq.
+	db.mu.lock()
+	active := db.mem
+	db.mu.unlock()
+
+	_, count, err := decode_batch(raw, (seq u64, kind KeyKind, k []u8, v []u8) error => {
+		active.put_internal(k, seq, kind, v)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	last_seq := base_seq + u64(count) - 1
+	db.next_seq = last_seq + 1
+	db.visible_seq.store(last_seq)
+
+	// Rotate memtable if full after this batch.
+	if active.approx_size() >= db.opts.memtable_size {
+		try db.rotate_memtable()
+	}
+	return nil
+}
+
+fn (db *DB) make_room_for_write() error {
+	for {
+		db.mu.lock()
+		if db.closed {
+			db.mu.unlock()
+			return err_closed()
+		}
+		if db.bg_err != nil {
+			err := db.bg_err
+			db.mu.unlock()
+			return err
+		}
+		bg := db.bg_running
+		l0_count := len(db.vset.current.levels[0])
+		imm_count := len(db.imms)
+		mem_full := db.mem.approx_size() >= db.opts.memtable_size
+		db.mu.unlock()
+
+		if !bg {
+			// Synchronous mode: flush and compact inline cleanly.
+			if mem_full {
+				try db.rotate_memtable()
+				try db.flush_one_imm()
+			} else if imm_count > 0 {
+				try db.flush_one_imm()
+			}
+			db.mu.lock()
+			c := pick_compaction(db.vset.current, db.opts.base_level_bytes)
+			db.mu.unlock()
+			if c != nil {
+				try db.run_compaction_step(c)
+			}
+			return nil
+		}
+
+		// Background mode: smooth slowdown before hard stall.
+		if l0_count >= l0_stop_trigger || imm_count >= db.opts.max_memtables - 1 {
+			if imm_count > 0 {
+				db.signal_flush()
+			}
+			if l0_count >= l0_compaction_trigger {
+				db.signal_compact()
+			}
+			_, err := db.stall_ch.recv_timeout(time.Duration{ns: 5 * time.millisecond})
+			if err != nil && errors.is(err, task.err_closed()) {
+				return err_closed()
+			}
+			continue
+		}
+		if l0_count >= l0_slowdown_trigger {
+			db.signal_compact()
+			_ = task.sleep(time.Duration{ns: time.millisecond})
+		}
+		if mem_full {
+			try db.rotate_memtable()
+		}
+		return nil
+	}
+}
+
+// Rotates active memtable & WAL. Caller is the write leader.
+fn (db *DB) rotate_memtable() error {
+	db.mu.lock()
+	if db.closed {
+		db.mu.unlock()
+		return err_closed()
+	}
+	if db.mem.count() == 0 {
+		db.mu.unlock()
+		return nil
+	}
+	new_wal_num := db.vset.alloc_file_num()
+	db.mu.unlock()
+
+	wf := try db.fs.create(wal_filename(db.dir, new_wal_num))
+	if err := db.fs.sync_dir(db.dir); err != nil {
+		_ = wf.close()
+		_ = db.fs.remove(wal_filename(db.dir, new_wal_num))
+		return err
+	}
+
+	if db.wal != nil {
+		_ = db.wal.sync()
+		_ = db.wal.close()
+	}
+	db.wal = new_log_writer(wf)
+	db.wal_num = new_wal_num
+
+	new_mem := new_memtable(new_wal_num)
+	db.mu.lock()
+	old_mem := db.mem
+	db.imms = append(db.imms, old_mem)
+	db.mem = new_mem
+	bg := db.bg_running
+	db.mu.unlock()
+
+	if bg {
+		db.signal_flush()
+	} else {
+		try db.flush_one_imm()
+		db.mu.lock()
+		c := pick_compaction(db.vset.current, db.opts.base_level_bytes)
+		db.mu.unlock()
+		if c != nil {
+			try db.run_compaction_step(c)
+		}
+	}
+	return nil
+}
+
+// Forces the active memtable to flush to an L0 SST file durably.
+pub fn (db *DB) flush() error {
+	// Serialize through the write leader lock so WAL rotation cannot race apply().
+	req := &WriteReq{
+		batch: nil,
+		notify: task.channel<i32>(1),
+	}
+	db.write_mu.lock()
+	for db.write_leader_active {
+		db.write_queue = append(db.write_queue, req)
+		db.write_mu.unlock()
+		_, _ = req.notify.recv()
+		db.write_mu.lock()
+		if req.finished {
+			// If drained by another leader, re-check loop.
+			req.finished = false
+		}
+	}
+	db.write_leader_active = true
+	db.write_mu.unlock()
+
+	err := db.rotate_memtable()
+
+	db.write_mu.lock()
+	db.write_leader_active = false
+	if len(db.write_queue) > 0 {
+		_, _ = db.write_queue[0].notify.try_send(1)
+	}
+	db.write_mu.unlock()
+
+	if err != nil {
+		return err
+	}
+	// Drain all immutable memtables.
+	for {
+		db.mu.lock()
+		empty := len(db.imms) == 0
+		db.mu.unlock()
+		if empty {
+			return nil
+		}
+		try db.flush_one_imm()
+	}
+}
+
+fn (db *DB) flush_one_imm() error {
+	db.mu.lock()
+	if db.flushing || len(db.imms) == 0 {
+		db.mu.unlock()
+		return nil
+	}
+	db.flushing = true
+	imm := db.imms[0]
+	imm.ref()
+	fnum := db.vset.alloc_file_num()
+	db.mu.unlock()
+
+	meta, err := db.write_memtable_to_sst(imm, fnum)
+
+	var obsolete_ssts []u64
+	var obsolete_wal u64 = 0
+	var new_log_num u64 = 0
+	var need_compact bool = false
+
+	db.mu.lock()
+	db.flushing = false
+	if err == nil {
+		// Remove imm from front of queue.
+		if len(db.imms) > 0 && db.imms[0] == imm {
+			db.imms = db.imms[1:]
+		}
+		next_log_num := db.mem.log_num
+		if len(db.imms) > 0 {
+			next_log_num = db.imms[0].log_num
+		}
+		flushed_seq := imm.max_seq.load()
+		if flushed_seq < db.vset.last_seq {
+			flushed_seq = db.vset.last_seq
+		}
+		edit := VersionEdit{
+			has_log_num: true,
+			log_num: next_log_num,
+			has_last_seq: true,
+			last_seq: flushed_seq,
+		}
+		if meta != nil {
+			edit.added = []*FileMeta{meta}
+		}
+		err = db.vset.log_and_apply(&edit)
+		if err == nil {
+			db.flushes_done++
+			obsolete_wal = imm.log_num
+			new_log_num = db.vset.log_num
+			obsolete_ssts = db.vset.take_unreferenced_obsolete_ssts()
+			need_compact = pick_compaction(db.vset.current, db.opts.base_level_bytes) != nil
+		}
+	}
+	bg := db.bg_running
+	db.mu.unlock()
+
+	// Release both flush ref and queue ref when successfully removed.
+	_ = imm.unref()
+	if err == nil {
+		_ = imm.unref()
+	}
+
+	if err == nil {
+		if obsolete_wal > 0 && obsolete_wal < new_log_num {
+			_ = db.fs.remove(wal_filename(db.dir, obsolete_wal))
+		}
+		db.delete_obsolete_ssts(obsolete_ssts)
+		db.signal_stall_waiters()
+		if need_compact && bg {
+			db.signal_compact()
+		}
+	}
+	return err
+}
+
+fn (db *DB) write_memtable_to_sst(mem *MemTable, fnum u64) (*FileMeta, error) {
+	if mem.count() == 0 {
+		return nil, nil
+	}
+	path := sst_filename(db.dir, fnum)
+	wf := try db.fs.create(path)
+	// L0 SSTs stay uncompressed for fast flushes.
+	tw := new_table_writer(wf, TableBuildOptions{
+		block_size: db.opts.block_size,
+		bloom_bits: db.opts.bloom_bits,
+		compression: Compression.none,
+	})
+
+	it := mem.new_iter()
+	for ok := it.first(); ok; ok = it.next() {
+		if err := tw.add(it.key(), it.value()); err != nil {
+			_ = wf.close()
+			_ = db.fs.remove(path)
+			return nil, err
+		}
+	}
+	for _, rt := range mem.fragmented_rangedels() {
+		tw.add_rangedel(rt)
+	}
+
+	summary, err := tw.finish()
+	cerr := wf.close()
+	if err != nil {
+		_ = db.fs.remove(path)
+		return nil, err
+	}
+	if cerr != nil {
+		_ = db.fs.remove(path)
+		return nil, cerr
+	}
+	if err := db.fs.sync_dir(db.dir); err != nil {
+		_ = db.fs.remove(path)
+		return nil, err
+	}
+
+	if summary.entry_count == 0 && !summary.has_rangedel {
+		_ = db.fs.remove(path)
+		return nil, nil
+	}
+	return &FileMeta{
+		file_num: fnum,
+		level: 0,
+		file_size: summary.file_size,
+		smallest: summary.smallest,
+		largest: summary.largest,
+		largest_exclusive: summary.largest_exclusive,
+		has_rangedel: summary.has_rangedel,
+	}, nil
+}
+
+// --- Compaction execution ---
+
+fn (db *DB) oldest_snapshot_seq_locked() u64 {
+	oldest := db.visible_seq.load()
+	for _, s := range db.snapshots {
+		if s < oldest {
+			oldest = s
+		}
+	}
+	return oldest
+}
+
+fn (db *DB) run_compaction_step(c *Compaction) error {
+	db.mu.lock()
+	if db.compacting || db.closed {
+		db.mu.unlock()
+		return nil
+	}
+	db.compacting = true
+	ver := db.vset.current
+	ver.ref()
+	oldest_snap := db.oldest_snapshot_seq_locked()
+	db.mu.unlock()
+
+	var outputs []*FileMeta
+	var run_err error
+
+	if c.is_trivial {
+		moved := c.inputs_src[0].clone()
+		moved.level = c.out_level
+		outputs = []*FileMeta{moved}
+	} else {
+		outputs, run_err = execute_compaction(
+			db.fs,
+			db.dir,
+			db.tc,
+			ver,
+			c,
+			oldest_snap,
+			db.opts.target_file_size,
+			db.opts,
+			() u64 => {
+				db.mu.lock()
+				defer db.mu.unlock()
+				return db.vset.alloc_file_num()
+			},
+		)
+	}
+
+	var obsolete_ssts []u64
+	db.mu.lock()
+	db.compacting = false
+	if run_err == nil {
+		var edit VersionEdit
+		for _, f := range c.inputs_src {
+			edit.deleted = append(edit.deleted, DeletedFile{level: c.level, file_num: f.file_num})
+		}
+		for _, f := range c.inputs_dst {
+			edit.deleted = append(edit.deleted, DeletedFile{level: c.out_level, file_num: f.file_num})
+		}
+		for _, f := range outputs {
+			edit.added = append(edit.added, f)
+		}
+		run_err = db.vset.log_and_apply(&edit)
+		if run_err == nil {
+			db.compacts_done++
+		}
+	}
+	if ver.unref() {
+		db.vset.remove_dead_version(ver)
+	}
+	obsolete_ssts = db.vset.take_unreferenced_obsolete_ssts()
+	db.mu.unlock()
+
+	db.delete_obsolete_ssts(obsolete_ssts)
+	db.signal_stall_waiters()
+	return run_err
+}
+
+// Manually flushes and compacts all levels overlapping [start, end).
+// Pass nil for start or end to leave that side unbounded.
+pub fn (db *DB) compact_range(start []u8, end []u8) error {
+	try db.flush()
+	for lvl := 0; lvl < num_levels - 1; lvl++ {
+		for {
+			db.mu.lock()
+			if db.closed {
+				db.mu.unlock()
+				return err_closed()
+			}
+			c := pick_manual_compaction(db.vset.current, lvl, start, end)
+			db.mu.unlock()
+			if c == nil {
+				break
+			}
+			try db.run_compaction_step(c)
+			// Avoid infinite loop if a single trivial move or level already drained.
+			if lvl == 0 {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+fn (db *DB) delete_obsolete_ssts(nums []u64) void {
+	for _, fnum := range nums {
+		db.tc.evict(fnum)
+		_ = db.fs.remove(sst_filename(db.dir, fnum))
+	}
+}
+
+// --- Public Read, Snapshot, and Iteration API ---
+
+fn (db *DB) acquire_read_state() (*Version, []*MemTable, u64, error) {
+	db.mu.lock()
+	defer db.mu.unlock()
+	if db.closed {
+		return nil, nil, 0, err_closed()
+	}
+	ver := db.vset.current
+	ver.ref()
+
+	// Ordered newest-to-oldest: active memtable first, then imms newest to oldest.
+	mems := make([]*MemTable, 0, 1 + len(db.imms))
+	db.mem.ref()
+	mems = append(mems, db.mem)
+	for i := len(db.imms) - 1; i >= 0; i-- {
+		db.imms[i].ref()
+		mems = append(mems, db.imms[i])
+	}
+	read_seq := db.visible_seq.load()
+	return ver, mems, read_seq, nil
+}
+
+fn (db *DB) release_read_state(ver *Version, mems []*MemTable) void {
+	for _, m := range mems {
+		_ = m.unref()
+	}
+	var obsolete []u64
+	db.mu.lock()
+	if ver != nil && ver.unref() {
+		db.vset.remove_dead_version(ver)
+		obsolete = db.vset.take_unreferenced_obsolete_ssts()
+	}
+	db.mu.unlock()
+	db.delete_obsolete_ssts(obsolete)
+}
+
+fn (db *DB) get_at(key []u8, read_seq u64) ([]u8, error) {
+	ver, mems, _, err := db.acquire_read_state()
+	if err != nil {
+		return nil, err
+	}
+	defer db.release_read_state(ver, mems)
+
+	for _, m := range mems {
+		st, val, _ := m.get(key, read_seq)
+		if st == LookupStatus.found {
+			return val, nil
+		}
+		if st == LookupStatus.deleted {
+			return nil, err_not_found()
+		}
+	}
+
+	st, val, _, err := ver.get(db.tc, key, read_seq)
+	if err != nil {
+		return nil, err
+	}
+	if st == LookupStatus.found {
+		return val, nil
+	}
+	return nil, err_not_found()
+}
+
+// Looks up key and returns an owned copy of its value, or err_not_found().
+pub fn (db *DB) get(key []u8) ([]u8, error) {
+	read_seq := db.visible_seq.load()
+	return db.get_at(key, read_seq)
+}
+
+fn (db *DB) new_iterator_at(start []u8, end []u8, read_seq u64) (*Iterator, error) {
+	ver, mems, _, err := db.acquire_read_state()
+	if err != nil {
+		return nil, err
+	}
+
+	var iters []InternalIter
+	var raw_rangedels []RangeTombstone
+
+	for _, m := range mems {
+		iters = append(iters, m.new_iter())
+		if rds := m.fragmented_rangedels(); len(rds) > 0 {
+			raw_rangedels = append(raw_rangedels, ...rds)
+		}
+	}
+
+	// L0 files overlapping [start, end).
+	for _, f := range ver.levels[0] {
+		if !file_overlaps_range(f, start, end, true) {
+			continue
+		}
+		pti, perr := new_pinned_table_iter(db.tc, f.file_num)
+		if perr != nil {
+			close_all_iters(iters)
+			db.release_read_state(ver, mems)
+			return nil, perr
+		}
+		iters = append(iters, pti)
+		if len(pti.entry.reader.rangedels) > 0 {
+			raw_rangedels = append(raw_rangedels, ...pti.entry.reader.rangedels)
+		}
+	}
+
+	// L1..Ln levels.
+	for lvl := 1; lvl < num_levels; lvl++ {
+		var lvl_files []*FileMeta
+		for _, f := range ver.levels[lvl] {
+			if file_overlaps_range(f, start, end, true) {
+				lvl_files = append(lvl_files, f)
+				if f.has_rangedel {
+					te, terr := db.tc.get(f.file_num)
+					if terr != nil {
+						close_all_iters(iters)
+						db.release_read_state(ver, mems)
+						return nil, terr
+					}
+					raw_rangedels = append(raw_rangedels, ...te.reader.rangedels)
+					te.release()
+				}
+			}
+		}
+		if len(lvl_files) > 0 {
+			iters = append(iters, new_level_iter(db.tc, lvl_files))
+		}
+	}
+
+	return &Iterator{
+		db: db,
+		ver: ver,
+		mems: mems,
+		read_seq: read_seq,
+		lower: clone_bytes(start),
+		upper: clone_bytes(end),
+		merge: new_merging_iter(iters),
+		rangedels: fragment_rangedels(raw_rangedels),
+	}, nil
+}
+
+// Opens a pull iterator over live keys in [start, end). Pass nil to leave a bound open.
+// Caller must call close() on the returned Iterator.
+pub fn (db *DB) scan(start []u8, end []u8) (*Iterator, error) {
+	read_seq := db.visible_seq.load()
+	return db.new_iterator_at(start, end, read_seq)
+}
+
+// Returns a fallible push iterator over live (key, value) pairs in [start, end),
+// usable directly with `try for k, v := range db.items(start, end)`.
+pub fn (db *DB) items(start []u8, end []u8) iter.TrySeq2<[]u8, []u8> {
+	it, err := db.scan(start, end)
+	return iterator_to_try_seq(it, err)
+}
+
+// Captures a consistent point-in-time read snapshot. Must call close() when done.
+pub fn (db *DB) snapshot() (*Snapshot, error) {
+	db.mu.lock()
+	defer db.mu.unlock()
+	if db.closed {
+		return nil, err_closed()
+	}
+	seq := db.visible_seq.load()
+	db.snapshots = append(db.snapshots, seq)
+	return &Snapshot{db: db, seq: seq}, nil
+}
+
+// Looks up key as of this snapshot.
+pub fn (s *Snapshot) get(key []u8) ([]u8, error) {
+	if s.closed || s.db == nil {
+		return nil, err_closed()
+	}
+	return s.db.get_at(key, s.seq)
+}
+
+// Opens a pull iterator over [start, end) as of this snapshot.
+pub fn (s *Snapshot) scan(start []u8, end []u8) (*Iterator, error) {
+	if s.closed || s.db == nil {
+		return nil, err_closed()
+	}
+	return s.db.new_iterator_at(start, end, s.seq)
+}
+
+// Returns a fallible push iterator over [start, end) as of this snapshot.
+pub fn (s *Snapshot) items(start []u8, end []u8) iter.TrySeq2<[]u8, []u8> {
+	it, err := s.scan(start, end)
+	return iterator_to_try_seq(it, err)
+}
+
+// Releases this snapshot so compaction can reclaim older shadowed versions.
+pub fn (s *Snapshot) close() void {
+	if s.closed || s.db == nil {
+		return
+	}
+	s.closed = true
+	db := s.db
+	s.db = nil
+	db.mu.lock()
+	for i, seq := range db.snapshots {
+		if seq == s.seq {
+			db.snapshots = slices.delete(db.snapshots, i, i + 1)
+			break
+		}
+	}
+	db.mu.unlock()
+}
+
+// Returns point-in-time metrics for the database.
+pub fn (db *DB) stats() Stats {
+	var st Stats
+	db.mu.lock()
+	v := db.vset.current
+	for lvl := 0; lvl < num_levels; lvl++ {
+		st.level_files[lvl] = len(v.levels[lvl])
+		st.level_bytes[lvl] = v.level_bytes(lvl)
+	}
+	if db.mem != nil {
+		st.mem_bytes = db.mem.approx_size()
+	}
+	st.imm_count = len(db.imms)
+	st.flushes = db.flushes_done
+	st.compactions = db.compacts_done
+	st.snapshots = len(db.snapshots)
+	db.mu.unlock()
+
+	hits, misses, used := db.cache.stats()
+	st.cache_hits = hits
+	st.cache_misses = misses
+	st.cache_bytes = used
+	return st
+}

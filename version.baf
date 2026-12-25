@@ -1,0 +1,868 @@
+import (
+	"atomic"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+)
+
+const num_levels i64 = 7
+const manifest_compact_threshold i64 = 16 * 1024 * 1024
+
+// Metadata for a single immutable SST file within a Version.
+type FileMeta struct {
+	file_num          u64
+	level             i64
+	file_size         i64
+	smallest          []u8
+	largest           []u8
+	largest_exclusive bool
+	has_rangedel      bool
+}
+
+fn (f *FileMeta) clone() *FileMeta {
+	return &FileMeta{
+		file_num: f.file_num,
+		level: f.level,
+		file_size: f.file_size,
+		smallest: clone_bytes(f.smallest),
+		largest: clone_bytes(f.largest),
+		largest_exclusive: f.largest_exclusive,
+		has_rangedel: f.has_rangedel,
+	}
+}
+
+fn (f *FileMeta) contains_user_key(key []u8) bool {
+	if bytes.compare(key, f.smallest) < 0 {
+		return false
+	}
+	c := bytes.compare(key, f.largest)
+	if f.largest_exclusive {
+		return c < 0
+	}
+	return c <= 0
+}
+
+fn (f *FileMeta) key_after_file(key []u8) bool {
+	c := bytes.compare(key, f.largest)
+	if f.largest_exclusive {
+		return c >= 0
+	}
+	return c > 0
+}
+
+// Reports whether file a ends strictly before file b begins.
+fn file_before(a *FileMeta, b *FileMeta) bool {
+	c := bytes.compare(a.largest, b.smallest)
+	if a.largest_exclusive {
+		return c <= 0
+	}
+	return c < 0
+}
+
+// Reports whether two files' key bounds overlap.
+fn files_overlap(a *FileMeta, b *FileMeta) bool {
+	return !file_before(a, b) && !file_before(b, a)
+}
+
+// Reports whether a file overlaps user key range [start, end] (inclusive or exclusive end).
+fn file_overlaps_range(f *FileMeta, start []u8, end []u8, end_exclusive bool) bool {
+	if start != nil {
+		c := bytes.compare(f.largest, start)
+		if f.largest_exclusive {
+			if c <= 0 {
+				return false
+			}
+		} else {
+			if c < 0 {
+				return false
+			}
+		}
+	}
+	if end != nil {
+		c := bytes.compare(end, f.smallest)
+		if end_exclusive {
+			if c <= 0 {
+				return false
+			}
+		} else {
+			if c < 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// --- File naming ---
+
+fn sst_filename(dir str, num u64) str {
+	return filepath.join(dir, fmt.sprintf("%06d.sst", num))
+}
+
+fn wal_filename(dir str, num u64) str {
+	return filepath.join(dir, fmt.sprintf("%06d.wal", num))
+}
+
+fn manifest_basename(num u64) str {
+	return fmt.sprintf("MANIFEST-%06d", num)
+}
+
+fn manifest_filename(dir str, num u64) str {
+	return filepath.join(dir, manifest_basename(num))
+}
+
+fn current_filename(dir str) str {
+	return filepath.join(dir, "CURRENT")
+}
+
+fn lock_filename(dir str) str {
+	return filepath.join(dir, "LOCK")
+}
+
+fn parse_numbered_file(name str, suffix str) (u64, bool) {
+	if !strings.has_suffix(name, suffix) {
+		return 0, false
+	}
+	stem := name[:len(name) - len(suffix)]
+	return parse_u64_digits(stem)
+}
+
+fn parse_manifest_file(name str) (u64, bool) {
+	if !strings.has_prefix(name, "MANIFEST-") {
+		return 0, false
+	}
+	return parse_u64_digits(name[len("MANIFEST-"):])
+}
+
+fn parse_u64_digits(s str) (u64, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	var v u64 = 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v * 10 + u64(c - '0')
+	}
+	return v, true
+}
+
+// --- Refcounted TableCache (caches open TableReaders safely) ---
+
+type TableCacheEntry struct {
+	reader *TableReader
+	refs   atomic.I32
+}
+
+fn (e *TableCacheEntry) retain() void {
+	_ = e.refs.add(1)
+}
+
+fn (e *TableCacheEntry) release() void {
+	if e == nil {
+		return
+	}
+	if e.refs.add(-1) == 0 {
+		_ = e.reader.close()
+	}
+}
+
+type TableCache struct {
+	fs      FS
+	dir     str
+	cache   *BlockCache
+	max_fds i64
+	mu      sync.Mutex
+	entries map[u64]*TableCacheEntry
+	order   []u64
+}
+
+fn new_table_cache(fs FS, dir str, cache *BlockCache, max_fds i64) *TableCache {
+	if max_fds <= 0 {
+		max_fds = 256
+	}
+	return &TableCache{
+		fs: fs,
+		dir: dir,
+		cache: cache,
+		max_fds: max_fds,
+		entries: make(map[u64]*TableCacheEntry),
+	}
+}
+
+fn (tc *TableCache) get(file_num u64) (*TableCacheEntry, error) {
+	tc.mu.lock()
+	if e, ok := tc.entries[file_num]; ok {
+		e.retain()
+		tc.mu.unlock()
+		return e, nil
+	}
+	tc.mu.unlock()
+
+	f := try tc.fs.open(sst_filename(tc.dir, file_num))
+	tr, err := open_table(file_num, f, tc.cache)
+	if err != nil {
+		_ = f.close()
+		return nil, err
+	}
+
+	var evicted []*TableCacheEntry
+	tc.mu.lock()
+	if existing, ok := tc.entries[file_num]; ok {
+		existing.retain()
+		tc.mu.unlock()
+		_ = tr.close()
+		return existing, nil
+	}
+	entry := &TableCacheEntry{reader: tr}
+	entry.refs.store(2) // 1 for cache, 1 for caller
+	tc.entries[file_num] = entry
+	tc.order = append(tc.order, file_num)
+	for len(tc.entries) > tc.max_fds && len(tc.order) > 0 {
+		old_num := tc.order[0]
+		tc.order = tc.order[1:]
+		if old_num == file_num {
+			continue
+		}
+		if oe, ok := tc.entries[old_num]; ok {
+			delete(tc.entries, old_num)
+			evicted = append(evicted, oe)
+		}
+	}
+	tc.mu.unlock()
+
+	for _, oe := range evicted {
+		oe.release()
+	}
+	return entry, nil
+}
+
+fn (tc *TableCache) evict(file_num u64) void {
+	tc.mu.lock()
+	e, ok := tc.entries[file_num]
+	if ok {
+		delete(tc.entries, file_num)
+	}
+	tc.mu.unlock()
+	if ok {
+		e.release()
+	}
+	if tc.cache != nil {
+		tc.cache.evict_file(file_num)
+	}
+}
+
+fn (tc *TableCache) close() void {
+	var all []*TableCacheEntry
+	tc.mu.lock()
+	for _, e := range tc.entries {
+		all = append(all, e)
+	}
+	tc.entries = make(map[u64]*TableCacheEntry)
+	tc.order = nil
+	tc.mu.unlock()
+	for _, e := range all {
+		e.release()
+	}
+}
+
+// --- Immutable refcounted Version ---
+
+type Version struct {
+	levels [num_levels][]*FileMeta
+	refs   atomic.I32
+	vset   *VersionSet
+}
+
+fn new_version(vset *VersionSet) *Version {
+	v := &Version{vset: vset}
+	v.refs.store(1)
+	return v
+}
+
+fn (v *Version) ref() void {
+	_ = v.refs.add(1)
+}
+
+// Decrements the refcount and returns true if this was the last reference.
+fn (v *Version) unref() bool {
+	return v.refs.add(-1) == 0
+}
+
+fn (v *Version) level_bytes(level i64) i64 {
+	var total i64 = 0
+	for _, f := range v.levels[level] {
+		total += f.file_size
+	}
+	return total
+}
+
+fn (v *Version) total_files() i64 {
+	var total i64 = 0
+	for lvl := 0; lvl < num_levels; lvl++ {
+		total += len(v.levels[lvl])
+	}
+	return total
+}
+
+fn (v *Version) live_file_set() map[u64]bool {
+	live := make(map[u64]bool)
+	for lvl := 0; lvl < num_levels; lvl++ {
+		for _, f := range v.levels[lvl] {
+			live[f.file_num] = true
+		}
+	}
+	return live
+}
+
+// Looks up user_key at read_seq across all SST levels in this immutable Version.
+fn (v *Version) get(tc *TableCache, user_key []u8, read_seq u64) (LookupStatus, []u8, u64, error) {
+	// L0 files can overlap; search newest (highest file_num) first.
+	l0 := v.levels[0]
+	for i := len(l0) - 1; i >= 0; i-- {
+		f := l0[i]
+		if !f.contains_user_key(user_key) {
+			continue
+		}
+		te := try tc.get(f.file_num)
+		st, val, seq, err := te.reader.get(user_key, read_seq)
+		te.release()
+		if err != nil {
+			return LookupStatus.not_found, nil, 0, err
+		}
+		if st != LookupStatus.not_found {
+			return st, val, seq, nil
+		}
+	}
+
+	// L1..Ln files are strictly non-overlapping and sorted by smallest key.
+	for lvl := 1; lvl < num_levels; lvl++ {
+		files := v.levels[lvl]
+		if len(files) == 0 {
+			continue
+		}
+		idx := find_file_for_key(files, user_key)
+		if idx < 0 {
+			continue
+		}
+		f := files[idx]
+		te := try tc.get(f.file_num)
+		st, val, seq, err := te.reader.get(user_key, read_seq)
+		te.release()
+		if err != nil {
+			return LookupStatus.not_found, nil, 0, err
+		}
+		if st != LookupStatus.not_found {
+			return st, val, seq, nil
+		}
+	}
+
+	return LookupStatus.not_found, nil, 0, nil
+}
+
+// Binary searches a sorted non-overlapping level for the unique file containing user_key.
+fn find_file_for_key(files []*FileMeta, user_key []u8) i64 {
+	lo := 0
+	hi := len(files)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if files[mid].key_after_file(user_key) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(files) && files[lo].contains_user_key(user_key) {
+		return lo
+	}
+	return -1
+}
+
+// Reports whether any file in levels strictly below out_level overlaps [start, end).
+fn (v *Version) has_overlap_below(out_level i64, start []u8, end []u8, end_exclusive bool) bool {
+	for lvl := out_level + 1; lvl < num_levels; lvl++ {
+		for _, f := range v.levels[lvl] {
+			if file_overlaps_range(f, start, end, end_exclusive) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// --- VersionEdit (MANIFEST delta) ---
+
+const edit_tag_log_num u64 = 1
+const edit_tag_next_file_num u64 = 2
+const edit_tag_last_seq u64 = 3
+const edit_tag_add_file u64 = 4
+const edit_tag_del_file u64 = 5
+
+type DeletedFile struct {
+	level    i64
+	file_num u64
+}
+
+type VersionEdit struct {
+	has_log_num       bool
+	log_num           u64
+	has_next_file_num bool
+	next_file_num     u64
+	has_last_seq      bool
+	last_seq          u64
+	added             []*FileMeta
+	deleted           []DeletedFile
+}
+
+fn (e *VersionEdit) encode() []u8 {
+	out := make([]u8, 0, 128)
+	if e.has_log_num {
+		out = binary.append_uvarint(out, edit_tag_log_num)
+		out = binary.append_uvarint(out, e.log_num)
+	}
+	if e.has_next_file_num {
+		out = binary.append_uvarint(out, edit_tag_next_file_num)
+		out = binary.append_uvarint(out, e.next_file_num)
+	}
+	if e.has_last_seq {
+		out = binary.append_uvarint(out, edit_tag_last_seq)
+		out = binary.append_uvarint(out, e.last_seq)
+	}
+	for _, d := range e.deleted {
+		out = binary.append_uvarint(out, edit_tag_del_file)
+		out = binary.append_uvarint(out, u64(d.level))
+		out = binary.append_uvarint(out, d.file_num)
+	}
+	for _, f := range e.added {
+		out = binary.append_uvarint(out, edit_tag_add_file)
+		out = binary.append_uvarint(out, u64(f.level))
+		out = binary.append_uvarint(out, f.file_num)
+		out = binary.append_uvarint(out, u64(f.file_size))
+		var flags u64 = 0
+		if f.largest_exclusive {
+			flags = flags | 1
+		}
+		if f.has_rangedel {
+			flags = flags | 2
+		}
+		out = binary.append_uvarint(out, flags)
+		out = binary.append_uvarint(out, u64(len(f.smallest)))
+		out = append(out, ...f.smallest)
+		out = binary.append_uvarint(out, u64(len(f.largest)))
+		out = append(out, ...f.largest)
+	}
+	return out
+}
+
+fn decode_version_edit(src []u8) (VersionEdit, error) {
+	var e VersionEdit
+	pos := 0
+	for pos < len(src) {
+		tag, n := binary.uvarint(src[pos:])
+		if n <= 0 {
+			return VersionEdit{}, err_corrupt()
+		}
+		pos += n
+
+		if tag == edit_tag_log_num {
+			v, vn := binary.uvarint(src[pos:])
+			if vn <= 0 {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += vn
+			e.has_log_num = true
+			e.log_num = v
+		} else if tag == edit_tag_next_file_num {
+			v, vn := binary.uvarint(src[pos:])
+			if vn <= 0 {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += vn
+			e.has_next_file_num = true
+			e.next_file_num = v
+		} else if tag == edit_tag_last_seq {
+			v, vn := binary.uvarint(src[pos:])
+			if vn <= 0 {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += vn
+			e.has_last_seq = true
+			e.last_seq = v
+		} else if tag == edit_tag_del_file {
+			lvl, ln := binary.uvarint(src[pos:])
+			if ln <= 0 || i64(lvl) >= num_levels {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += ln
+			fnum, fn_len := binary.uvarint(src[pos:])
+			if fn_len <= 0 {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += fn_len
+			e.deleted = append(e.deleted, DeletedFile{level: i64(lvl), file_num: fnum})
+		} else if tag == edit_tag_add_file {
+			lvl, n1 := binary.uvarint(src[pos:])
+			if n1 <= 0 || i64(lvl) >= num_levels {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += n1
+			fnum, n2 := binary.uvarint(src[pos:])
+			if n2 <= 0 {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += n2
+			fsz, n3 := binary.uvarint(src[pos:])
+			if n3 <= 0 {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += n3
+			flags, n4 := binary.uvarint(src[pos:])
+			if n4 <= 0 {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += n4
+			slen, n5 := binary.uvarint(src[pos:])
+			if n5 <= 0 || pos + n5 + i64(slen) > len(src) {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += n5
+			smallest := clone_bytes(src[pos:pos + i64(slen)])
+			pos += i64(slen)
+			llen, n6 := binary.uvarint(src[pos:])
+			if n6 <= 0 || pos + n6 + i64(llen) > len(src) {
+				return VersionEdit{}, err_corrupt()
+			}
+			pos += n6
+			largest := clone_bytes(src[pos:pos + i64(llen)])
+			pos += i64(llen)
+
+			e.added = append(e.added, &FileMeta{
+				file_num: fnum,
+				level: i64(lvl),
+				file_size: i64(fsz),
+				smallest: smallest,
+				largest: largest,
+				largest_exclusive: (flags & 1) != 0,
+				has_rangedel: (flags & 2) != 0,
+			})
+		} else {
+			return VersionEdit{}, err_corrupt()
+		}
+	}
+	return e, nil
+}
+
+// --- VersionSet (manages MANIFEST, CURRENT, and active Versions) ---
+
+type VersionSet struct {
+	fs              FS
+	dir             str
+	current         *Version
+	live_versions   []*Version // versions with refs > 0 (for safe obsolete file GC)
+	obsolete_ssts   map[u64]bool
+	next_file_num   u64
+	manifest_num    u64
+	manifest_writer *LogWriter
+	manifest_bytes  i64
+	log_num         u64
+	last_seq        u64
+}
+
+fn new_version_set(fs FS, dir str) *VersionSet {
+	vs := &VersionSet{
+		fs: fs,
+		dir: dir,
+		obsolete_ssts: make(map[u64]bool),
+		next_file_num: 2, // 1 reserved for initial MANIFEST
+		manifest_num: 1,
+		log_num: 0,
+		last_seq: 0,
+	}
+	v := new_version(vs)
+	vs.current = v
+	vs.live_versions = []*Version{v}
+	return vs
+}
+
+fn (vs *VersionSet) alloc_file_num() u64 {
+	n := vs.next_file_num
+	vs.next_file_num++
+	return n
+}
+
+fn (vs *VersionSet) apply_to_version(base *Version, edit *VersionEdit) *Version {
+	next := new_version(vs)
+	for lvl := 0; lvl < num_levels; lvl++ {
+		del_set := make(map[u64]bool)
+		for _, d := range edit.deleted {
+			if d.level == lvl {
+				del_set[d.file_num] = true
+			}
+		}
+		files := make([]*FileMeta, 0, len(base.levels[lvl]) + len(edit.added))
+		for _, f := range base.levels[lvl] {
+			if !del_set[f.file_num] {
+				files = append(files, f)
+			}
+		}
+		for _, f := range edit.added {
+			if f.level == lvl {
+				files = append(files, f.clone())
+			}
+		}
+		if lvl == 0 {
+			// L0 sorted by file_num ascending (newest at end).
+			slices.sort_func(files, (a, b) => {
+				if a.file_num < b.file_num {
+					return -1
+				}
+				if a.file_num > b.file_num {
+					return 1
+				}
+				return 0
+			})
+		} else {
+			// L1..Ln sorted by smallest user key ascending.
+			slices.sort_func(files, (a, b) => {
+				if c := bytes.compare(a.smallest, b.smallest); c != 0 {
+					return c
+				}
+				if a.file_num < b.file_num {
+					return -1
+				}
+				if a.file_num > b.file_num {
+					return 1
+				}
+				return 0
+			})
+		}
+		next.levels[lvl] = files
+	}
+	return next
+}
+
+fn (vs *VersionSet) snapshot_edit(v *Version) VersionEdit {
+	var e VersionEdit
+	e.has_log_num = true
+	e.log_num = vs.log_num
+	e.has_next_file_num = true
+	e.next_file_num = vs.next_file_num
+	e.has_last_seq = true
+	e.last_seq = vs.last_seq
+	for lvl := 0; lvl < num_levels; lvl++ {
+		for _, f := range v.levels[lvl] {
+			e.added = append(e.added, f.clone())
+		}
+	}
+	return e
+}
+
+// Writes a brand new MANIFEST containing the full snapshot of v and swaps CURRENT atomically.
+fn (vs *VersionSet) write_new_manifest(v *Version) error {
+	old_manifest := vs.manifest_num
+	new_num := vs.alloc_file_num()
+	path := manifest_filename(vs.dir, new_num)
+	wf := try vs.fs.create(path)
+	lw := new_log_writer(wf)
+
+	snap := vs.snapshot_edit(v)
+	raw := snap.encode()
+	if err := lw.write_record(raw); err != nil {
+		_ = lw.close()
+		_ = vs.fs.remove(path)
+		return err
+	}
+	if err := lw.sync(); err != nil {
+		_ = lw.close()
+		_ = vs.fs.remove(path)
+		return err
+	}
+
+	cur_data := []u8(manifest_basename(new_num) + "\n")
+	if err := write_file_atomic_fs(vs.fs, vs.dir, "CURRENT", cur_data); err != nil {
+		_ = lw.close()
+		_ = vs.fs.remove(path)
+		return err
+	}
+
+	if vs.manifest_writer != nil {
+		_ = vs.manifest_writer.close()
+	}
+	vs.manifest_writer = lw
+	vs.manifest_num = new_num
+	vs.manifest_bytes = len(raw)
+
+	if old_manifest != 0 && old_manifest != new_num {
+		_ = vs.fs.remove(manifest_filename(vs.dir, old_manifest))
+	}
+	return nil
+}
+
+// Recovers VersionSet from CURRENT + MANIFEST, or initializes a fresh manifest if none exists.
+fn (vs *VersionSet) recover(create_if_missing bool) (bool, error) {
+	if !vs.fs.exists(current_filename(vs.dir)) {
+		if !create_if_missing {
+			return false, errors.new("tampdb: database does not exist")
+		}
+		try vs.write_new_manifest(vs.current)
+		return true, nil
+	}
+
+	cur_raw := try read_all_fs(vs.fs, current_filename(vs.dir))
+	name := strings.trim_space(str(cur_raw))
+	mnum, ok := parse_manifest_file(name)
+	if !ok {
+		return false, err_corrupt()
+	}
+
+	mpath := filepath.join(vs.dir, name)
+	rf := try vs.fs.open(mpath)
+	defer rf.close()
+
+	lr := try new_log_reader(rf, false)
+	v := vs.current
+	for {
+		rec, err := lr.next()
+		if err != nil {
+			if errors.is(err, io.eof()) {
+				break
+			}
+			return false, err
+		}
+		edit := try decode_version_edit(rec)
+		v = vs.apply_to_version(v, &edit)
+		if edit.has_log_num && edit.log_num > vs.log_num {
+			vs.log_num = edit.log_num
+		}
+		if edit.has_next_file_num && edit.next_file_num > vs.next_file_num {
+			vs.next_file_num = edit.next_file_num
+		}
+		if edit.has_last_seq && edit.last_seq > vs.last_seq {
+			vs.last_seq = edit.last_seq
+		}
+		for _, f := range edit.added {
+			if f.file_num >= vs.next_file_num {
+				vs.next_file_num = f.file_num + 1
+			}
+		}
+	}
+
+	if mnum >= vs.next_file_num {
+		vs.next_file_num = mnum + 1
+	}
+	vs.manifest_num = mnum
+	vs.current = v
+	vs.live_versions = []*Version{v}
+
+	// Rewrite a clean, compacted MANIFEST on open so torn tails cannot linger.
+	try vs.write_new_manifest(vs.current)
+	return false, nil
+}
+
+// Logs edit durably to MANIFEST and installs the new Version. Caller holds DB.mu.
+fn (vs *VersionSet) log_and_apply(edit *VersionEdit) error {
+	if !edit.has_log_num {
+		edit.has_log_num = true
+		edit.log_num = vs.log_num
+	}
+	if !edit.has_next_file_num {
+		edit.has_next_file_num = true
+		edit.next_file_num = vs.next_file_num
+	}
+	if !edit.has_last_seq {
+		edit.has_last_seq = true
+		edit.last_seq = vs.last_seq
+	}
+
+	next := vs.apply_to_version(vs.current, edit)
+
+	if vs.manifest_writer == nil || vs.manifest_bytes >= manifest_compact_threshold {
+		if edit.has_log_num {
+			vs.log_num = edit.log_num
+		}
+		if edit.has_last_seq {
+			vs.last_seq = edit.last_seq
+		}
+		try vs.write_new_manifest(next)
+	} else {
+		raw := edit.encode()
+		try vs.manifest_writer.write_record(raw)
+		try vs.manifest_writer.sync()
+		vs.manifest_bytes += len(raw)
+		if edit.has_log_num {
+			vs.log_num = edit.log_num
+		}
+		if edit.has_last_seq {
+			vs.last_seq = edit.last_seq
+		}
+	}
+
+	// Mark deleted SSTs as candidates for obsolete cleanup once no live version needs them.
+	for _, d := range edit.deleted {
+		vs.obsolete_ssts[d.file_num] = true
+	}
+	// If an added file reuses a number (never happens, defensive), remove from obsolete.
+	for _, f := range edit.added {
+		delete(vs.obsolete_ssts, f.file_num)
+	}
+
+	old := vs.current
+	vs.current = next
+	vs.live_versions = append(vs.live_versions, next)
+	if old.unref() {
+		vs.remove_dead_version(old)
+	}
+	return nil
+}
+
+fn (vs *VersionSet) remove_dead_version(dead *Version) void {
+	for i, v := range vs.live_versions {
+		if v == dead {
+			vs.live_versions = slices.delete(vs.live_versions, i, i + 1)
+			return
+		}
+	}
+}
+
+// Returns obsolete SST file numbers that are no longer referenced by ANY live Version.
+// Caller holds DB.mu.
+fn (vs *VersionSet) take_unreferenced_obsolete_ssts() []u64 {
+	if len(vs.obsolete_ssts) == 0 {
+		return nil
+	}
+	referenced := make(map[u64]bool)
+	for _, v := range vs.live_versions {
+		for lvl := 0; lvl < num_levels; lvl++ {
+			for _, f := range v.levels[lvl] {
+				referenced[f.file_num] = true
+			}
+		}
+	}
+	var ready []u64
+	for fnum := range vs.obsolete_ssts {
+		if !referenced[fnum] {
+			ready = append(ready, fnum)
+		}
+	}
+	for _, fnum := range ready {
+		delete(vs.obsolete_ssts, fnum)
+	}
+	return ready
+}
+
+fn (vs *VersionSet) close() error {
+	if vs.manifest_writer != nil {
+		w := vs.manifest_writer
+		vs.manifest_writer = nil
+		return w.close()
+	}
+	return nil
+}

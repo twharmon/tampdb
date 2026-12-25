@@ -1,0 +1,79 @@
+import (
+	"bytes"
+	"fmt"
+	"testing"
+)
+
+fn test_memtable_put_get_mvcc_and_rangedel(t *testing.T) void {
+	m := new_memtable(1)
+	m.put_internal([]u8("apple"), 1, KeyKind.put, []u8("v1"))
+	m.put_internal([]u8("banana"), 2, KeyKind.put, []u8("v2"))
+	m.put_internal([]u8("apple"), 3, KeyKind.put, []u8("v3"))
+	m.put_internal([]u8("banana"), 4, KeyKind.delete, nil)
+	m.put_internal([]u8("cherry"), 5, KeyKind.put, []u8("v5"))
+	m.put_internal([]u8("a"), 6, KeyKind.range_delete, []u8("c"))
+	m.put_internal([]u8("apple"), 7, KeyKind.put, []u8("v7"))
+
+	// Snapshot at seq 1 sees apple=v1, no banana.
+	st, v, _ := m.get([]u8("apple"), 1)
+	t.equal(st, LookupStatus.found, "apple@1")
+	t.assert(bytes.equal(v, []u8("v1")), "apple@1 val")
+	st, _, _ = m.get([]u8("banana"), 1)
+	t.equal(st, LookupStatus.not_found, "banana@1")
+
+	// Snapshot at seq 3 sees apple=v3, banana=v2.
+	st, v, _ = m.get([]u8("apple"), 3)
+	t.equal(st, LookupStatus.found, "apple@3")
+	t.assert(bytes.equal(v, []u8("v3")), "apple@3 val")
+	st, v, _ = m.get([]u8("banana"), 3)
+	t.equal(st, LookupStatus.found, "banana@3")
+	t.assert(bytes.equal(v, []u8("v2")), "banana@3 val")
+
+	// Snapshot at seq 4 sees banana deleted.
+	st, _, _ = m.get([]u8("banana"), 4)
+	t.equal(st, LookupStatus.deleted, "banana@4")
+
+	// Snapshot at seq 6 sees apple deleted by [a, c)@6, cherry untouched.
+	st, _, _ = m.get([]u8("apple"), 6)
+	t.equal(st, LookupStatus.deleted, "apple@6 deleted by rangedel")
+	st, v, _ = m.get([]u8("cherry"), 6)
+	t.equal(st, LookupStatus.found, "cherry@6 untouched")
+	t.assert(bytes.equal(v, []u8("v5")), "cherry@6 val")
+
+	// Snapshot at seq 7 sees apple re-inserted after rangedel.
+	st, v, _ = m.get([]u8("apple"), 7)
+	t.equal(st, LookupStatus.found, "apple@7 restored")
+	t.assert(bytes.equal(v, []u8("v7")), "apple@7 val")
+}
+
+fn test_memtable_large_ordered_iteration(t *testing.T) void {
+	m := new_memtable(2)
+	n := 2000
+	// Insert in scrambled order to exercise slab growth and skiplist pointers.
+	for i := 0; i < n; i++ {
+		idx := (i * 7919) % n
+		k := []u8(fmt.sprintf("key-%05d", idx))
+		v := []u8(fmt.sprintf("val-%05d", idx))
+		m.put_internal(k, u64(i + 1), KeyKind.put, v)
+	}
+	t.equal(m.count(), n, "entry count")
+
+	it := m.new_iter()
+	count := 0
+	for ok := it.first(); ok; ok = it.next() {
+		ik, dec := decode_internal_key(it.key())
+		t.assert(dec, "decode key")
+		want_k := []u8(fmt.sprintf("key-%05d", count))
+		want_v := []u8(fmt.sprintf("val-%05d", count))
+		t.assert(bytes.equal(ik.user_key, want_k), "sorted key")
+		t.assert(bytes.equal(it.value(), want_v), "matching value")
+		count++
+	}
+	t.equal(count, n, "iterated all entries")
+
+	// Test seek.
+	target := InternalKey{user_key: []u8("key-01234"), seq: max_seq_num, kind: KeyKind.max_kind}.encode()
+	t.assert(it.seek(target), "seek found")
+	ik, _ := decode_internal_key(it.key())
+	t.assert(bytes.equal(ik.user_key, []u8("key-01234")), "seek exact key")
+}

@@ -1,0 +1,368 @@
+import (
+	"bytes"
+	"compress/zstd"
+	"encoding/binary"
+)
+
+const block_restart_interval i64 = 16
+const block_trailer_size i64 = 5 // compression(1) + masked_crc32c(4)
+const max_decompressed_block_size i64 = 64 * 1024 * 1024
+
+// Block compression algorithm stored in SST block trailers.
+pub type Compression enum u8 {
+	none = 0
+	zstd = 1
+}
+
+// Byte range of a block inside an SST file (excluding the 5-byte trailer).
+type BlockHandle struct {
+	offset u64
+	size   u64
+}
+
+fn (h BlockHandle) append_to(dst []u8) []u8 {
+	dst = binary.append_uvarint(dst, h.offset)
+	return binary.append_uvarint(dst, h.size)
+}
+
+fn decode_block_handle(src []u8) (BlockHandle, i64, bool) {
+	off, n1 := binary.uvarint(src)
+	if n1 <= 0 {
+		return BlockHandle{}, 0, false
+	}
+	sz, n2 := binary.uvarint(src[n1:])
+	if n2 <= 0 {
+		return BlockHandle{}, 0, false
+	}
+	return BlockHandle{offset: off, size: sz}, n1 + n2, true
+}
+
+// Builds a prefix-compressed sorted block with periodic restart points.
+type BlockBuilder struct {
+	buf              []u8
+	restarts         []u32
+	counter          i64
+	restart_interval i64
+	last_key         []u8
+	finished         bool
+}
+
+fn new_block_builder(restart_interval i64) *BlockBuilder {
+	if restart_interval <= 0 {
+		restart_interval = block_restart_interval
+	}
+	return &BlockBuilder{
+		buf: make([]u8, 0, 4096),
+		restarts: []u32{0},
+		counter: 0,
+		restart_interval: restart_interval,
+		last_key: nil,
+		finished: false,
+	}
+}
+
+fn (b *BlockBuilder) reset() void {
+	b.buf = b.buf[:0]
+	b.restarts = b.restarts[:0]
+	b.restarts = append(b.restarts, 0)
+	b.counter = 0
+	b.last_key = b.last_key[:0]
+	b.finished = false
+}
+
+fn (b *BlockBuilder) empty() bool {
+	return len(b.buf) == 0
+}
+
+fn (b *BlockBuilder) current_size() i64 {
+	return len(b.buf) + len(b.restarts) * 4 + 4
+}
+
+fn (b *BlockBuilder) add(key []u8, val []u8) void {
+	shared := 0
+	if b.counter < b.restart_interval {
+		min_len := len(b.last_key)
+		if len(key) < min_len {
+			min_len = len(key)
+		}
+		for shared < min_len && b.last_key[shared] == key[shared] {
+			shared++
+		}
+	} else {
+		b.restarts = append(b.restarts, u32(len(b.buf)))
+		b.counter = 0
+	}
+
+	non_shared := len(key) - shared
+	b.buf = binary.append_uvarint(b.buf, u64(shared))
+	b.buf = binary.append_uvarint(b.buf, u64(non_shared))
+	b.buf = binary.append_uvarint(b.buf, u64(len(val)))
+	b.buf = append(b.buf, ...key[shared:])
+	b.buf = append(b.buf, ...val)
+
+	b.last_key = append(b.last_key[:0], ...key)
+	b.counter++
+}
+
+fn (b *BlockBuilder) finish() []u8 {
+	for _, r := range b.restarts {
+		b.buf = binary.little_endian().append_u32(b.buf, r)
+	}
+	b.buf = binary.little_endian().append_u32(b.buf, u32(len(b.restarts)))
+	b.finished = true
+	return b.buf
+}
+
+// Encodes raw block payload with optional compression and 5-byte trailer.
+fn encode_block_with_trailer(raw []u8, comp Compression) ([]u8, error) {
+	payload := raw
+	used_comp := Compression.none
+	if comp == Compression.zstd && len(raw) >= 128 {
+		compressed := try zstd.compress(raw, zstd.best_speed)
+		// Only keep compressed form if it saves at least 12.5%.
+		if len(compressed) < len(raw) - (len(raw) / 8) {
+			payload = compressed
+			used_comp = Compression.zstd
+		}
+	}
+
+	out := make([]u8, len(payload) + block_trailer_size)
+	_ = copy(out, payload)
+	out[len(payload)] = u8(used_comp)
+	crc := crc32c(out[:len(payload) + 1])
+	binary.little_endian().put_u32(out[len(payload) + 1:], mask_crc(crc))
+	return out, nil
+}
+
+// Verifies CRC-32C trailer and decompresses a block read from disk.
+fn decode_block_with_trailer(framed []u8) ([]u8, error) {
+	if len(framed) < block_trailer_size {
+		return nil, err_corrupt()
+	}
+	body_len := len(framed) - block_trailer_size
+	stored_masked := binary.little_endian().u32(framed[body_len + 1:])
+	expected := crc32c(framed[:body_len + 1])
+	if unmask_crc(stored_masked) != expected {
+		return nil, err_corrupt()
+	}
+	comp, ok := enum_from<Compression>(framed[body_len])
+	if !ok {
+		return nil, err_corrupt()
+	}
+	body := framed[:body_len]
+	if comp == Compression.none {
+		return body, nil
+	}
+	if comp == Compression.zstd {
+		out, err := zstd.decompress(body, max_decompressed_block_size)
+		if err != nil {
+			return nil, err_corrupt()
+		}
+		return out, nil
+	}
+	return nil, err_corrupt()
+}
+
+// Pull cursor over entries in an uncompressed prefix-compressed block.
+// Optionally pins a CacheHandle and releases it on close() or re-init.
+type BlockIter struct {
+	data             []u8
+	handle           *CacheHandle
+	restarts_offset  i64
+	num_restarts     i64
+	use_internal_cmp bool
+
+	offset      i64 // byte offset of current entry
+	next_offset i64 // byte offset of next entry
+	key_buf     []u8
+	val         []u8
+	is_valid    bool
+	iter_err    error
+}
+
+fn new_block_iter(data []u8, handle *CacheHandle, use_internal_cmp bool) (*BlockIter, error) {
+	if len(data) < 4 {
+		if handle != nil {
+			handle.release()
+		}
+		return nil, err_corrupt()
+	}
+	num_restarts := i64(binary.little_endian().u32(data[len(data) - 4:]))
+	restarts_offset := len(data) - 4 - num_restarts * 4
+	if num_restarts <= 0 || restarts_offset < 0 {
+		if handle != nil {
+			handle.release()
+		}
+		return nil, err_corrupt()
+	}
+	return &BlockIter{
+		data: data,
+		handle: handle,
+		restarts_offset: restarts_offset,
+		num_restarts: num_restarts,
+		use_internal_cmp: use_internal_cmp,
+		key_buf: make([]u8, 0, 64),
+	}, nil
+}
+
+fn (it *BlockIter) compare_keys(a []u8, b []u8) i64 {
+	if it.use_internal_cmp {
+		return compare_internal_raw(a, b)
+	}
+	return bytes.compare(a, b)
+}
+
+fn (it *BlockIter) restart_point(idx i64) i64 {
+	pos := it.restarts_offset + idx * 4
+	return i64(binary.little_endian().u32(it.data[pos:pos + 4]))
+}
+
+fn (it *BlockIter) parse_entry_at(off i64) bool {
+	if off >= it.restarts_offset {
+		it.is_valid = false
+		return false
+	}
+	pos := off
+	shared, n1 := binary.uvarint(it.data[pos:it.restarts_offset])
+	if n1 <= 0 {
+		it.iter_err = err_corrupt()
+		it.is_valid = false
+		return false
+	}
+	pos += n1
+	non_shared, n2 := binary.uvarint(it.data[pos:it.restarts_offset])
+	if n2 <= 0 {
+		it.iter_err = err_corrupt()
+		it.is_valid = false
+		return false
+	}
+	pos += n2
+	vlen, n3 := binary.uvarint(it.data[pos:it.restarts_offset])
+	if n3 <= 0 {
+		it.iter_err = err_corrupt()
+		it.is_valid = false
+		return false
+	}
+	pos += n3
+
+	if i64(shared) > len(it.key_buf) || pos + i64(non_shared) + i64(vlen) > it.restarts_offset {
+		it.iter_err = err_corrupt()
+		it.is_valid = false
+		return false
+	}
+
+	it.key_buf = append(it.key_buf[:i64(shared)], ...it.data[pos:pos + i64(non_shared)])
+	pos += i64(non_shared)
+	it.val = it.data[pos:pos + i64(vlen)]
+	pos += i64(vlen)
+
+	it.offset = off
+	it.next_offset = pos
+	it.is_valid = true
+	return true
+}
+
+fn (it *BlockIter) first() bool {
+	if it.restarts_offset == 0 {
+		it.is_valid = false
+		return false
+	}
+	it.key_buf = it.key_buf[:0]
+	return it.parse_entry_at(0)
+}
+
+fn (it *BlockIter) next() bool {
+	if !it.is_valid {
+		return false
+	}
+	return it.parse_entry_at(it.next_offset)
+}
+
+// Seeks to the first entry with key >= target.
+fn (it *BlockIter) seek(target []u8) bool {
+	if it.restarts_offset == 0 {
+		it.is_valid = false
+		return false
+	}
+	// Binary search restart points for the last restart whose key < target.
+	left := 0
+	right := it.num_restarts - 1
+	for left < right {
+		mid := (left + right + 1) / 2
+		off := it.restart_point(mid)
+		k, ok := it.peek_restart_key(off)
+		if !ok {
+			it.iter_err = err_corrupt()
+			it.is_valid = false
+			return false
+		}
+		if it.compare_keys(k, target) < 0 {
+			left = mid
+		} else {
+			right = mid - 1
+		}
+	}
+
+	// Linear scan from restart point `left`.
+	it.key_buf = it.key_buf[:0]
+	off := it.restart_point(left)
+	for it.parse_entry_at(off) {
+		if it.compare_keys(it.key_buf, target) >= 0 {
+			return true
+		}
+		off = it.next_offset
+	}
+	return false
+}
+
+fn (it *BlockIter) peek_restart_key(off i64) ([]u8, bool) {
+	if off < 0 || off >= it.restarts_offset {
+		return nil, false
+	}
+	pos := off
+	shared, n1 := binary.uvarint(it.data[pos:it.restarts_offset])
+	if n1 <= 0 || shared != 0 {
+		return nil, false
+	}
+	pos += n1
+	non_shared, n2 := binary.uvarint(it.data[pos:it.restarts_offset])
+	if n2 <= 0 {
+		return nil, false
+	}
+	pos += n2
+	_, n3 := binary.uvarint(it.data[pos:it.restarts_offset])
+	if n3 <= 0 {
+		return nil, false
+	}
+	pos += n3
+	if pos + i64(non_shared) > it.restarts_offset {
+		return nil, false
+	}
+	return it.data[pos:pos + i64(non_shared)], true
+}
+
+fn (it *BlockIter) valid() bool {
+	return it.is_valid
+}
+
+fn (it *BlockIter) key() []u8 {
+	return it.key_buf
+}
+
+fn (it *BlockIter) value() []u8 {
+	return it.val
+}
+
+fn (it *BlockIter) err() error {
+	return it.iter_err
+}
+
+fn (it *BlockIter) close() error {
+	it.is_valid = false
+	if it.handle != nil {
+		it.handle.release()
+		it.handle = nil
+	}
+	it.data = nil
+	return it.iter_err
+}

@@ -1,0 +1,61 @@
+# tampdb Design Specification
+
+An embedded LSM-tree key-value storage engine written in pure Baf, taking the proven strengths of RocksDB, Pebble, and Badger while omitting their complexity and failure modes.
+
+## Goals
+
+- **Flexible & general-purpose:** Raw `[]u8` keys and values; predictable latency across small-KV, scan-heavy, and mixed workloads.
+- **Importable pure-Baf library:** Zero C dependencies; built directly on Baf's `std/` (`os`, `hash/crc32`, `compress/zstd`, `atomic`, `sync`, `task`, `unsafe`, `iter`).
+- **Simple, rock-solid core:** Clean layering, small public API, crash-safe file protocol, and deterministic oracle + crash-injection testing from day 1.
+- **GC-friendly memory layout:** Arena-slab skiplist memtables (no per-entry GC pointers) and an off-heap `mmap`-backed refcounted block cache invisible to GC tracing.
+
+## What We Take & What We Leave Out
+
+- **From RocksDB:** Dynamic leveled compaction, trivial moves, WAL group commit, prefix-compressed data blocks with restart points, optional zstd compression, incremental CRC-32C `MANIFEST`. *(Omitted: 300+ knobs, cliff write stalls, range deletes mixed into data blocks, column families, merge operators.)*
+- **From Pebble:** Strict layering, immutable refcounted `Version` snapshots, separate pre-fragmented `rangedel` block per SST, injectable `FS` + deterministic crash/oracle tests. *(Omitted: distributed/virtual SST/shared storage machinery.)*
+- **From Badger:** Clean MVCC sequence-number snapshots, future threshold-based key/value separation (Phase 2 flush/compaction-time blob files) and optional OCC transactions. *(Omitted: mandatory vLog for small values, online vLog GC stalls, `mmap`-by-default storage, forced retry loops for plain KV ops.)*
+
+## Key & MVCC Model
+
+- **Internal key:** `user_key || trailer (8-byte LE u64)` where `trailer = (seq << 8) | kind`.
+  - `seq`: strictly monotonic 56-bit sequence number.
+  - `kind`: `delete = 0`, `put = 1`, `range_delete = 2`, `put_blob = 3` (reserved for Phase 2).
+- **Order:** `user_key` ascending (`bytes.compare`), then `trailer` descending (newest version first).
+- **Visibility:** `visible_seq` advances with atomic `release` only after WAL write and memtable apply finish. Readers capture `read_seq = visible_seq.load(acquire)`.
+- **Snapshots:** Active snapshot sequence numbers are tracked so compaction never drops versions or tombstones needed by an open snapshot.
+
+## On-Disk Layout
+
+```text
+<db>/
+  LOCK              # flock(LOCK_EX | LOCK_NB) single-writer lock
+  CURRENT           # active MANIFEST filename (atomic rename)
+  MANIFEST-NNNNNN   # framed CRC-32C log of VersionEdits
+  NNNNNN.wal        # framed CRC-32C write-ahead log of WriteBatches
+  NNNNNN.sst        # immutable sorted string table
+```
+
+### Framed Log (WAL & MANIFEST)
+- 32 KiB physical blocks with 7-byte headers: `masked_crc32c u32`, `len u16`, `type u8` (`full=1, first=2, middle=3, last=4`).
+- Torn tail frames terminate recovery cleanly.
+
+### SST Format
+```text
+[ data block 0 .. N-1 ]
+[ filter block (optional, tagged: 1=blocked_bloom, 2=reserved_ribbon) ]
+[ rangedel block (optional, pre-fragmented non-overlapping spans) ]
+[ index block ]
+[ metaindex block ]
+[ footer (64 bytes: magic, version, flags, handles, masked_crc32c) ]
+```
+- Every block has a 5-byte trailer: `compression u8 (0=none, 1=zstd)` + `masked_crc32c u32`.
+- Data blocks use prefix compression with restart points every 16 keys.
+- `FileMeta` bounds (`smallest`, `largest`, `largest_exclusive`) cover both point keys and range-delete endpoints.
+
+## Crash-Safety Invariants
+
+1. Hold `flock(LOCK_EX | LOCK_NB)` on `LOCK` for the lifetime of `DB`.
+2. Never overwrite an existing `.sst` file.
+3. Always `fdatasync(file)` before referencing a file in `MANIFEST` or swapping `CURRENT`, and `fsync(dir)` after creates/renames.
+4. Never unlink an obsolete file until the synced `MANIFEST` drops it and its refcount reaches zero.
+5. Verify invariants continuously using `MemFS` crash-replay and differential oracle tests.

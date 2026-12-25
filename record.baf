@@ -1,0 +1,257 @@
+import (
+	"encoding/binary"
+	"errors"
+	"io"
+)
+
+// Physical block framing for WAL and MANIFEST logs (LevelDB/RocksDB/Pebble layout).
+const log_block_size i64 = 32768
+const log_header_size i64 = 7
+
+const rec_zero u8 = 0
+const rec_full u8 = 1
+const rec_first u8 = 2
+const rec_middle u8 = 3
+const rec_last u8 = 4
+
+// Appends CRC-32C framed logical records across 32 KiB physical blocks.
+type LogWriter struct {
+	file         WritableFile
+	block_offset i64
+	buf          []u8
+}
+
+fn new_log_writer(file WritableFile) *LogWriter {
+	return &LogWriter{
+		file: file,
+		block_offset: 0,
+		buf: make([]u8, 0, log_block_size),
+	}
+}
+
+fn new_log_writer_at(file WritableFile, existing_size i64) *LogWriter {
+	return &LogWriter{
+		file: file,
+		block_offset: existing_size % log_block_size,
+		buf: make([]u8, 0, log_block_size),
+	}
+}
+
+fn (w *LogWriter) write_record(payload []u8) error {
+	w.buf = w.buf[:0]
+	begin := true
+	left := len(payload)
+	pos := 0
+	for {
+		leftover := log_block_size - w.block_offset
+		if leftover < log_header_size {
+			// Pad remainder of physical block with zeros.
+			for range leftover {
+				w.buf = append(w.buf, 0)
+			}
+			w.block_offset = 0
+			leftover = log_block_size
+		}
+
+		avail := leftover - log_header_size
+		frag_len := left
+		if frag_len > avail {
+			frag_len = avail
+		}
+		end := frag_len == left
+
+		var rec_type u8
+		if begin && end {
+			rec_type = rec_full
+		} else if begin {
+			rec_type = rec_first
+		} else if end {
+			rec_type = rec_last
+		} else {
+			rec_type = rec_middle
+		}
+
+		frag := payload[pos:pos + frag_len]
+		var type_byte [1]u8
+		type_byte[0] = rec_type
+		crc := crc32c_update(crc32c(type_byte[:]), frag)
+		masked := mask_crc(crc)
+
+		var hdr [log_header_size]u8
+		binary.little_endian().put_u32(hdr[0:4], masked)
+		binary.little_endian().put_u16(hdr[4:6], u16(frag_len))
+		hdr[6] = rec_type
+
+		w.buf = append(w.buf, ...hdr[:])
+		w.buf = append(w.buf, ...frag)
+
+		w.block_offset += log_header_size + frag_len
+		pos += frag_len
+		left -= frag_len
+		begin = false
+
+		if left == 0 {
+			break
+		}
+	}
+	return w.file.write(w.buf)
+}
+
+fn (w *LogWriter) sync() error {
+	return w.file.sync()
+}
+
+fn (w *LogWriter) close() error {
+	return w.file.close()
+}
+
+// Reads framed logical records from a WAL or MANIFEST file.
+// If strict is false, a torn or corrupt tail ends iteration cleanly (io.eof()).
+type LogReader struct {
+	file         ReadableFile
+	file_size    i64
+	block_offset i64 // file offset of next 32 KiB block to load
+	buf          []u8
+	pos          i64
+	end          i64
+	strict       bool
+	eof          bool
+}
+
+fn new_log_reader(file ReadableFile, strict bool) (*LogReader, error) {
+	sz := try file.size()
+	return &LogReader{
+		file: file,
+		file_size: sz,
+		block_offset: 0,
+		buf: make([]u8, log_block_size),
+		pos: 0,
+		end: 0,
+		strict: strict,
+		eof: false,
+	}, nil
+}
+
+// Reads the next complete logical record, or returns (nil, io.eof()) at end.
+fn (r *LogReader) next() ([]u8, error) {
+	var scratch []u8
+	in_frag := false
+
+	for {
+		rec_type, frag, err := r.read_fragment()
+		if err != nil {
+			if errors.is(err, io.eof()) {
+				if in_frag && r.strict {
+					return nil, err_corrupt()
+				}
+				return nil, io.eof()
+			}
+			if !r.strict {
+				r.eof = true
+				return nil, io.eof()
+			}
+			return nil, err
+		}
+
+		if rec_type == rec_full {
+			if in_frag {
+				if r.strict {
+					return nil, err_corrupt()
+				}
+				// Discard incomplete prior record and return this fresh full record.
+				scratch = scratch[:0]
+				in_frag = false
+			}
+			return clone_bytes(frag), nil
+		} else if rec_type == rec_first {
+			if in_frag && r.strict {
+				return nil, err_corrupt()
+			}
+			scratch = append(scratch[:0], ...frag)
+			in_frag = true
+		} else if rec_type == rec_middle {
+			if !in_frag {
+				if r.strict {
+					return nil, err_corrupt()
+				}
+				continue
+			}
+			scratch = append(scratch, ...frag)
+		} else if rec_type == rec_last {
+			if !in_frag {
+				if r.strict {
+					return nil, err_corrupt()
+				}
+				continue
+			}
+			scratch = append(scratch, ...frag)
+			return clone_bytes(scratch), nil
+		} else {
+			if r.strict {
+				return nil, err_corrupt()
+			}
+			r.eof = true
+			return nil, io.eof()
+		}
+	}
+}
+
+fn (r *LogReader) read_fragment() (u8, []u8, error) {
+	for {
+		if r.eof {
+			return 0, nil, io.eof()
+		}
+		if r.end - r.pos < log_header_size {
+			if r.block_offset >= r.file_size {
+				r.eof = true
+				return 0, nil, io.eof()
+			}
+			to_read := log_block_size
+			if r.file_size - r.block_offset < to_read {
+				to_read = r.file_size - r.block_offset
+			}
+			n, err := r.file.read_at(r.buf[:to_read], r.block_offset)
+			if err != nil && !errors.is(err, io.eof()) {
+				return 0, nil, err
+			}
+			r.block_offset += n
+			r.pos = 0
+			r.end = n
+			if n < log_header_size {
+				r.eof = true
+				if n > 0 && r.strict {
+					return 0, nil, err_corrupt()
+				}
+				return 0, nil, io.eof()
+			}
+		}
+
+		hdr := r.buf[r.pos:r.pos + log_header_size]
+		stored_masked := binary.little_endian().u32(hdr[0:4])
+		length := i64(binary.little_endian().u16(hdr[4:6]))
+		rec_type := hdr[6]
+
+		if rec_type == rec_zero && stored_masked == 0 && length == 0 {
+			// Zero-padded end of preallocated or partially flushed block.
+			r.pos = r.end
+			continue
+		}
+
+		if r.pos + log_header_size + length > r.end {
+			r.eof = true
+			return 0, nil, err_corrupt()
+		}
+
+		frag := r.buf[r.pos + log_header_size:r.pos + log_header_size + length]
+		var type_byte [1]u8
+		type_byte[0] = rec_type
+		expected := crc32c_update(crc32c(type_byte[:]), frag)
+		if unmask_crc(stored_masked) != expected {
+			r.eof = true
+			return 0, nil, err_corrupt()
+		}
+
+		r.pos += log_header_size + length
+		return rec_type, frag, nil
+	}
+}

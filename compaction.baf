@@ -1,0 +1,488 @@
+import (
+	"bytes"
+	"slices"
+)
+
+const l0_compaction_trigger i64 = 4
+const l0_slowdown_trigger i64 = 8
+const l0_stop_trigger i64 = 12
+const level_size_multiplier i64 = 10
+
+// Describes one planned leveled compaction from `level` into `level + 1`.
+type Compaction struct {
+	level      i64
+	out_level  i64
+	inputs_src []*FileMeta
+	inputs_dst []*FileMeta
+	is_trivial bool
+}
+
+// Computes dynamic level target sizes derived from the bottommost non-empty level
+// (RocksDB dynamic leveled compaction), avoiding wasted empty intermediate levels.
+fn compute_level_targets(v *Version, base_bytes i64) [num_levels]i64 {
+	var targets [num_levels]i64
+	if base_bytes <= 0 {
+		base_bytes = 64 * 1024 * 1024
+	}
+
+	bottom := 0
+	for lvl := num_levels - 1; lvl >= 1; lvl-- {
+		if len(v.levels[lvl]) > 0 {
+			bottom = lvl
+			break
+		}
+	}
+	if bottom == 0 {
+		targets[1] = base_bytes
+		for lvl := 2; lvl < num_levels; lvl++ {
+			targets[lvl] = targets[lvl - 1] * level_size_multiplier
+		}
+		return targets
+	}
+
+	bottom_bytes := v.level_bytes(bottom)
+	if bottom_bytes < base_bytes {
+		bottom_bytes = base_bytes
+	}
+	targets[bottom] = bottom_bytes
+	for lvl := bottom - 1; lvl >= 1; lvl-- {
+		t := targets[lvl + 1] / level_size_multiplier
+		if t < base_bytes {
+			t = base_bytes
+		}
+		targets[lvl] = t
+	}
+	for lvl := bottom + 1; lvl < num_levels; lvl++ {
+		targets[lvl] = targets[lvl - 1] * level_size_multiplier
+	}
+	return targets
+}
+
+// Picks the highest-priority compaction for Version v, or returns nil if none needed.
+fn pick_compaction(v *Version, base_level_bytes i64) *Compaction {
+	targets := compute_level_targets(v, base_level_bytes)
+
+	best_level := -1
+	var best_score f64 = 0.0
+
+	l0_score := f64(len(v.levels[0])) / f64(l0_compaction_trigger)
+	if l0_score >= 1.0 {
+		best_level = 0
+		best_score = l0_score
+	}
+
+	for lvl := 1; lvl < num_levels - 1; lvl++ {
+		if len(v.levels[lvl]) == 0 {
+			continue
+		}
+		score := f64(v.level_bytes(lvl)) / f64(targets[lvl])
+		if score >= 1.0 && score > best_score {
+			best_score = score
+			best_level = lvl
+		}
+	}
+
+	if best_level < 0 {
+		return nil
+	}
+	return build_compaction_for_file(v, best_level, v.levels[best_level][0])
+}
+
+// Picks a manual compaction covering [start, end) at the first level with overlapping files.
+fn pick_manual_compaction(v *Version, level i64, start []u8, end []u8) *Compaction {
+	if level < 0 || level >= num_levels - 1 {
+		return nil
+	}
+	var picked []*FileMeta
+	for _, f := range v.levels[level] {
+		if file_overlaps_range(f, start, end, true) {
+			picked = append(picked, f)
+		}
+	}
+	if len(picked) == 0 {
+		return nil
+	}
+	return build_compaction_for_files(v, level, picked)
+}
+
+fn build_compaction_for_file(v *Version, level i64, seed *FileMeta) *Compaction {
+	return build_compaction_for_files(v, level, []*FileMeta{seed})
+}
+
+fn build_compaction_for_files(v *Version, level i64, seeds []*FileMeta) *Compaction {
+	src := make([]*FileMeta, len(seeds))
+	_ = copy(src, seeds)
+
+	// In L0, files overlap; transitively pull in all overlapping L0 files so
+	// we never move a newer version beneath an older L0 file for the same key.
+	if level == 0 {
+		changed := true
+		for changed {
+			changed = false
+			min_k, max_k, max_ex := files_bounds(src)
+			for _, f := range v.levels[0] {
+				if !contains_file_num(src, f.file_num) && file_overlaps_range(f, min_k, max_k, max_ex) {
+					src = append(src, f)
+					changed = true
+				}
+			}
+		}
+		slices.sort_func(src, (a, b) => {
+			if a.file_num < b.file_num {
+				return -1
+			}
+			if a.file_num > b.file_num {
+				return 1
+			}
+			return 0
+		})
+	}
+
+	min_k, max_k, max_ex := files_bounds(src)
+	out_level := level + 1
+	var dst []*FileMeta
+	for _, f := range v.levels[out_level] {
+		if file_overlaps_range(f, min_k, max_k, max_ex) {
+			dst = append(dst, f)
+		}
+	}
+
+	is_trivial := level >= 1 && len(src) == 1 && len(dst) == 0
+	return &Compaction{
+		level: level,
+		out_level: out_level,
+		inputs_src: src,
+		inputs_dst: dst,
+		is_trivial: is_trivial,
+	}
+}
+
+fn contains_file_num(files []*FileMeta, num u64) bool {
+	for _, f := range files {
+		if f.file_num == num {
+			return true
+		}
+	}
+	return false
+}
+
+fn files_bounds(files []*FileMeta) ([]u8, []u8, bool) {
+	if len(files) == 0 {
+		return nil, nil, false
+	}
+	min_k := files[0].smallest
+	max_k := files[0].largest
+	max_ex := files[0].largest_exclusive
+	for i := 1; i < len(files); i++ {
+		f := files[i]
+		if bytes.compare(f.smallest, min_k) < 0 {
+			min_k = f.smallest
+		}
+		c := bytes.compare(f.largest, max_k)
+		if c > 0 {
+			max_k = f.largest
+			max_ex = f.largest_exclusive
+		} else if c == 0 && !f.largest_exclusive {
+			// Inclusive bound subsumes exclusive bound at the same key.
+			max_ex = false
+		}
+	}
+	return min_k, max_k, max_ex
+}
+
+// Filters fragmented range tombstones for compaction:
+// - Keeps every seq > oldest_snap_seq.
+// - Keeps at most one highest seq <= oldest_snap_seq per disjoint segment,
+//   and drops it completely if no lower level overlaps that segment.
+fn filter_compaction_rangedels(
+	spans []RangeTombstone,
+	v *Version,
+	out_level i64,
+	oldest_snap_seq u64,
+) []RangeTombstone {
+	frag := fragment_rangedels(spans)
+	if len(frag) == 0 {
+		return nil
+	}
+	var out []RangeTombstone
+	i := 0
+	for i < len(frag) {
+		seg_start := frag[i].start
+		seg_end := frag[i].end
+		kept_under_snap := false
+		bottommost := !v.has_overlap_below(out_level, seg_start, seg_end, true)
+
+		for i < len(frag) && bytes.compare(frag[i].start, seg_start) == 0 {
+			rt := frag[i]
+			i++
+			if rt.seq > oldest_snap_seq {
+				out = append(out, rt)
+			} else if !kept_under_snap {
+				kept_under_snap = true
+				if !bottommost {
+					out = append(out, rt)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// Clips a list of range tombstones at split_key into (< split_key) and (>= split_key).
+// Guarantees output SSTs in L1..Ln remain strictly non-overlapping.
+fn split_rangedels_at(spans []RangeTombstone, split_key []u8) ([]RangeTombstone, []RangeTombstone) {
+	var left []RangeTombstone
+	var right []RangeTombstone
+	for _, rt := range spans {
+		if bytes.compare(rt.end, split_key) <= 0 {
+			left = append(left, rt)
+		} else if bytes.compare(rt.start, split_key) >= 0 {
+			right = append(right, rt)
+		} else {
+			left = append(left, RangeTombstone{
+				start: clone_bytes(rt.start),
+				end: clone_bytes(split_key),
+				seq: rt.seq,
+			})
+			right = append(right, RangeTombstone{
+				start: clone_bytes(split_key),
+				end: clone_bytes(rt.end),
+				seq: rt.seq,
+			})
+		}
+	}
+	return left, right
+}
+
+// Executes a non-trivial compaction, writing output SST files and returning their metadata.
+// Does NOT modify VersionSet (caller applies VersionEdit under DB.mu).
+fn execute_compaction(
+	fs FS,
+	dir str,
+	tc *TableCache,
+	v *Version,
+	c *Compaction,
+	oldest_snap_seq u64,
+	target_file_size i64,
+	opts Options,
+	alloc_file_num fn() u64,
+) ([]*FileMeta, error) {
+	if target_file_size <= 0 {
+		target_file_size = 16 * 1024 * 1024
+	}
+
+	// Build merging iterator + gather all input range tombstones.
+	var iters []InternalIter
+	var raw_rangedels []RangeTombstone
+
+	if c.level == 0 {
+		for _, f := range c.inputs_src {
+			pti, err := new_pinned_table_iter(tc, f.file_num)
+			if err != nil {
+				close_all_iters(iters)
+				return nil, err
+			}
+			iters = append(iters, pti)
+			if len(pti.entry.reader.rangedels) > 0 {
+				raw_rangedels = append(raw_rangedels, ...pti.entry.reader.rangedels)
+			}
+		}
+	} else {
+		iters = append(iters, new_level_iter(tc, c.inputs_src))
+		for _, f := range c.inputs_src {
+			if f.has_rangedel {
+				te, err := tc.get(f.file_num)
+				if err != nil {
+					close_all_iters(iters)
+					return nil, err
+				}
+				raw_rangedels = append(raw_rangedels, ...te.reader.rangedels)
+				te.release()
+			}
+		}
+	}
+
+	if len(c.inputs_dst) > 0 {
+		iters = append(iters, new_level_iter(tc, c.inputs_dst))
+		for _, f := range c.inputs_dst {
+			if f.has_rangedel {
+				te, err := tc.get(f.file_num)
+				if err != nil {
+					close_all_iters(iters)
+					return nil, err
+				}
+				raw_rangedels = append(raw_rangedels, ...te.reader.rangedels)
+				te.release()
+			}
+		}
+	}
+
+	merge := new_merging_iter(iters)
+	defer merge.close()
+
+	all_rangedels := fragment_rangedels(raw_rangedels)
+	remaining_rd := filter_compaction_rangedels(raw_rangedels, v, c.out_level, oldest_snap_seq)
+
+	// Select compression: uncompressed on L0/L1 when flexible, zstd on L2+ if enabled.
+	comp := opts.compression
+	if c.out_level <= 1 && opts.compression == Compression.zstd {
+		// Keep L0/L1 fast if default; user compression applies cleanly at L2+.
+		comp = Compression.none
+	}
+	tbl_opts := TableBuildOptions{
+		block_size: opts.block_size,
+		bloom_bits: opts.bloom_bits,
+		compression: comp,
+	}
+
+	var outputs []*FileMeta
+	var cur_file WritableFile
+	var cur_writer *TableWriter
+	var cur_num u64 = 0
+
+	var last_user_key []u8
+	has_last_key := false
+	seen_under_snap := false
+
+	finish_current := (rd_slice []RangeTombstone) error => {
+		if cur_writer == nil {
+			return nil
+		}
+		for _, rt := range rd_slice {
+			cur_writer.add_rangedel(rt)
+		}
+		summary, err := cur_writer.finish()
+		cerr := cur_file.close()
+		cur_writer = nil
+		cur_file = nil
+		if err != nil {
+			_ = fs.remove(sst_filename(dir, cur_num))
+			return err
+		}
+		if cerr != nil {
+			_ = fs.remove(sst_filename(dir, cur_num))
+			return cerr
+		}
+		outputs = append(outputs, &FileMeta{
+			file_num: cur_num,
+			level: c.out_level,
+			file_size: summary.file_size,
+			smallest: summary.smallest,
+			largest: summary.largest,
+			largest_exclusive: summary.largest_exclusive,
+			has_rangedel: summary.has_rangedel,
+		})
+		return nil
+	}
+
+	open_next := () error => {
+		cur_num = alloc_file_num()
+		wf := try fs.create(sst_filename(dir, cur_num))
+		cur_file = wf
+		cur_writer = new_table_writer(wf, tbl_opts)
+		return nil
+	}
+
+	for ok := merge.first(); ok; ok = merge.next() {
+		raw_key := merge.key()
+		ik, dec := decode_internal_key(raw_key)
+		if !dec {
+			cleanup_compaction_files(fs, dir, cur_file, cur_num, outputs)
+			return nil, err_corrupt()
+		}
+
+		same_key := has_last_key && bytes.equal(ik.user_key, last_user_key)
+		if !same_key {
+			last_user_key = append(last_user_key[:0], ...ik.user_key)
+			has_last_key = true
+			seen_under_snap = false
+
+			// Roll over SST only at a user-key boundary so all versions of a key
+			// stay in a single file.
+			if cur_writer != nil && i64(cur_writer.offset) >= target_file_size {
+				left_rd, right_rd := split_rangedels_at(remaining_rd, ik.user_key)
+				remaining_rd = right_rd
+				if err := finish_current(left_rd); err != nil {
+					cleanup_compaction_files(fs, dir, cur_file, cur_num, outputs)
+					return nil, err
+				}
+			}
+		}
+
+		drop := false
+		if ik.seq <= oldest_snap_seq {
+			if seen_under_snap {
+				// Shadowed by a newer version already <= oldest_snap_seq.
+				drop = true
+			} else {
+				seen_under_snap = true
+				// Check if covered by a newer range tombstone also <= oldest_snap_seq.
+				rd_seq := fragmented_max_seq(all_rangedels, ik.user_key, oldest_snap_seq)
+				if rd_seq > ik.seq {
+					drop = true
+				} else if ik.kind == KeyKind.delete && !v.has_overlap_below(c.out_level, ik.user_key, ik.user_key, false) {
+					// Point tombstone at bottommost overlapping level can be discarded.
+					drop = true
+				}
+			}
+		}
+
+		if drop {
+			continue
+		}
+
+		if cur_writer == nil {
+			if err := open_next(); err != nil {
+				cleanup_compaction_files(fs, dir, cur_file, cur_num, outputs)
+				return nil, err
+			}
+		}
+		if err := cur_writer.add(raw_key, merge.value()); err != nil {
+			cleanup_compaction_files(fs, dir, cur_file, cur_num, outputs)
+			return nil, err
+		}
+	}
+
+	if err := merge.err(); err != nil {
+		cleanup_compaction_files(fs, dir, cur_file, cur_num, outputs)
+		return nil, err
+	}
+
+	// If any surviving range tombstones remain and no point entries opened a file,
+	// open one file to carry them so deletes are never lost.
+	if cur_writer == nil && len(remaining_rd) > 0 {
+		if err := open_next(); err != nil {
+			cleanup_compaction_files(fs, dir, cur_file, cur_num, outputs)
+			return nil, err
+		}
+	}
+	if cur_writer != nil {
+		if err := finish_current(remaining_rd); err != nil {
+			cleanup_compaction_files(fs, dir, cur_file, cur_num, outputs)
+			return nil, err
+		}
+	}
+	if len(outputs) > 0 {
+		if err := fs.sync_dir(dir); err != nil {
+			cleanup_compaction_files(fs, dir, nil, 0, outputs)
+			return nil, err
+		}
+	}
+	return outputs, nil
+}
+
+fn close_all_iters(iters []InternalIter) void {
+	for _, it := range iters {
+		_ = it.close()
+	}
+}
+
+fn cleanup_compaction_files(fs FS, dir str, cur_file WritableFile, cur_num u64, outputs []*FileMeta) void {
+	if cur_file != nil {
+		_ = cur_file.close()
+		_ = fs.remove(sst_filename(dir, cur_num))
+	}
+	for _, f := range outputs {
+		_ = fs.remove(sst_filename(dir, f.file_num))
+	}
+}

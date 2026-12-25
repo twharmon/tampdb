@@ -1,0 +1,114 @@
+import (
+	"bytes"
+	"fmt"
+	"testing"
+)
+
+fn test_bloom_filter_accuracy(t *testing.T) void {
+	b := new_bloom_builder(10)
+	n := 2000
+	for i := 0; i < n; i++ {
+		b.add([]u8(fmt.sprintf("present-key-%06d", i)))
+	}
+	filt := b.finish()
+	t.assert(len(filt) > bloom_header_bytes, "non-empty filter")
+
+	// Zero false negatives.
+	for i := 0; i < n; i++ {
+		t.assert(bloom_may_contain(filt, []u8(fmt.sprintf("present-key-%06d", i))), "no false negative")
+	}
+
+	// False positive rate should be well under 3% at 10 bits/key.
+	fp := 0
+	probes := 5000
+	for i := 0; i < probes; i++ {
+		if bloom_may_contain(filt, []u8(fmt.sprintf("absent-key-%06d", i))) {
+			fp++
+		}
+	}
+	t.assert(fp < probes * 3 / 100, fmt.sprintf("false positive rate too high: %d/%d", fp, probes))
+}
+
+fn test_sst_roundtrip_zstd_bloom_rangedel(t *testing.T) void {
+	fs := new_mem_fs()
+	t.equal(fs.mkdir_all("/db"), nil, "mkdir")
+	cache := new_block_cache(4 * 1024 * 1024)
+	defer cache.close()
+
+	for _, comp := range []Compression{Compression.none, Compression.zstd} {
+		path := "/db/000001.sst"
+		wf, err := fs.create(path)
+		t.equal(err, nil, "create sst")
+
+		tw := new_table_writer(wf, TableBuildOptions{
+			block_size: 512, // small blocks to exercise multi-block index + seek
+			bloom_bits: 10,
+			compression: comp,
+		})
+
+		n := 500
+		for i := 0; i < n; i++ {
+			k := []u8(fmt.sprintf("key-%05d", i))
+			v := []u8(fmt.sprintf("value-payload-repeated-repeated-%05d", i))
+			ik := InternalKey{user_key: k, seq: u64(i + 1), kind: KeyKind.put}.encode()
+			t.equal(tw.add(ik, v), nil, "add entry")
+		}
+		// Add a range delete covering [key-00100, key-00200) at seq 1000,
+		// and another covering [zzz-a, zzz-z) beyond all point keys.
+		tw.add_rangedel(RangeTombstone{start: []u8("key-00100"), end: []u8("key-00200"), seq: 1000})
+		tw.add_rangedel(RangeTombstone{start: []u8("zzz-a"), end: []u8("zzz-z"), seq: 1001})
+
+		summary, err := tw.finish()
+		t.equal(err, nil, "finish sst")
+		t.equal(wf.close(), nil, "close writer")
+		t.equal(summary.entry_count, n, "entry count")
+		t.assert(summary.has_rangedel, "has rangedel")
+		t.assert(bytes.equal(summary.smallest, []u8("key-00000")), "smallest")
+		t.assert(bytes.equal(summary.largest, []u8("zzz-z")), "largest includes rangedel end")
+		t.assert(summary.largest_exclusive, "largest is exclusive")
+
+		rf, err := fs.open(path)
+		t.equal(err, nil, "open sst")
+		tr, err := open_table(1, rf, cache)
+		t.equal(err, nil, "open_table")
+
+		// Point get inside rangedel at seq 1000 -> deleted.
+		st, _, _, err := tr.get([]u8("key-00150"), 1000)
+		t.equal(err, nil, "get 150")
+		t.equal(st, LookupStatus.deleted, "150 deleted by rangedel@1000")
+
+		// Point get inside rangedel at seq 500 (before rangedel!) -> found.
+		st, v, _, err := tr.get([]u8("key-00150"), 500)
+		t.equal(err, nil, "get 150@500")
+		t.equal(st, LookupStatus.found, "150 visible at seq 500")
+		t.assert(bytes.equal(v, []u8("value-payload-repeated-repeated-00150")), "val 150")
+
+		// Key NOT in point bloom filter, but covered by [zzz-a, zzz-z)@1001 -> deleted!
+		st, _, _, err = tr.get([]u8("zzz-m"), 2000)
+		t.equal(err, nil, "get zzz-m")
+		t.equal(st, LookupStatus.deleted, "rangedel works even on bloom miss")
+
+		// Missing key outside rangedels -> not_found.
+		st, _, _, err = tr.get([]u8("missing"), 2000)
+		t.equal(err, nil, "get missing")
+		t.equal(st, LookupStatus.not_found, "missing not found")
+
+		// Full scan via TableIter.
+		it, err := tr.new_iter()
+		t.equal(err, nil, "new_iter")
+		count := 0
+		for ok := it.first(); ok; ok = it.next() {
+			ik, dec := decode_internal_key(it.key())
+			t.assert(dec, "decode")
+			want_k := []u8(fmt.sprintf("key-%05d", count))
+			t.assert(bytes.equal(ik.user_key, want_k), "scan key order")
+			count++
+		}
+		t.equal(it.err(), nil, "iter err nil")
+		t.equal(it.close(), nil, "iter close")
+		t.equal(count, n, "scanned all entries")
+
+		t.equal(tr.close(), nil, "close table")
+		cache.evict_file(1)
+	}
+}

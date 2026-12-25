@@ -1,0 +1,57 @@
+import (
+	"bytes"
+	"fmt"
+	"testing"
+)
+
+fn test_offheap_block_cache_sieve_and_refcount(t *testing.T) void {
+	// Small cache: 16 shards * 4096 = 64 KiB total; test eviction within shards.
+	c := new_block_cache(16 * 8192)
+
+	// Insert 100 4 KiB blocks so eviction definitely fires.
+	pinned := make([]*CacheHandle, 0, 10)
+	for i := 0; i < 100; i++ {
+		buf := make([]u8, 3000)
+		msg := []u8(fmt.sprintf("block-%04d", i))
+		_ = copy(buf, msg)
+		h := c.put(1, u64(i * 4096), buf)
+		t.assert(h != nil, "put returned handle")
+		t.assert(bytes.equal(h.bytes()[:len(msg)], msg), "off-heap copy intact")
+		if i < 5 {
+			// Keep first 5 pinned even past eviction and close!
+			pinned = append(pinned, h)
+		} else {
+			h.release()
+		}
+	}
+
+	// Hit recent entries.
+	got := c.get(1, u64(99 * 4096))
+	t.assert(got != nil, "recent block cached")
+	t.assert(bytes.has_prefix(got.bytes(), []u8("block-0099")), "hit content matches")
+	got.release()
+
+	hits, _, used := c.stats()
+	t.assert(hits >= 1, "recorded hit")
+	t.assert(used > 0 && used <= 16 * 8192, "used within budget")
+
+	// Oversized block (> 64 KiB) works via direct mmap/munmap.
+	c_big := new_block_cache(16 * 262144)
+	big := make([]u8, 100000)
+	big[0] = 0xab
+	big[99999] = 0xcd
+	hb := c_big.put(2, 0, big)
+	t.assert(hb != nil, "oversize block cached")
+	t.equal(hb.bytes()[0], u8(0xab), "oversize start")
+	t.equal(hb.bytes()[99999], u8(0xcd), "oversize end")
+	hb.release()
+	c_big.close()
+
+	// Closing cache while pinned handles remain must NOT invalidate pinned handles.
+	c.close()
+	for i, h := range pinned {
+		want := []u8(fmt.sprintf("block-%04d", i))
+		t.assert(bytes.equal(h.bytes()[:len(want)], want), "pinned handle still valid after close")
+		h.release()
+	}
+}

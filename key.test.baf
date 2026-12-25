@@ -1,0 +1,83 @@
+import (
+	"bytes"
+	"testing"
+)
+
+fn test_internal_key_ordering(t *testing.T) void {
+	k1 := InternalKey{user_key: []u8("a"), seq: 10, kind: KeyKind.put}.encode()
+	k2 := InternalKey{user_key: []u8("a"), seq: 5, kind: KeyKind.put}.encode()
+	k3 := InternalKey{user_key: []u8("ab"), seq: 100, kind: KeyKind.put}.encode()
+
+	// Same user key: higher seq comes first.
+	t.assert(compare_internal_raw(k1, k2) < 0, "newer seq should sort first")
+	// Shorter prefix user key sorts before longer user key regardless of seq.
+	t.assert(compare_internal_raw(k2, k3) < 0, "a should sort before ab even with lower seq")
+	t.assert(compare_internal_raw(k1, k3) < 0, "a should sort before ab")
+	t.equal(compare_internal_raw(k1, k1), 0, "equal keys compare 0")
+
+	dec, ok := decode_internal_key(k1)
+	t.assert(ok, "decode ok")
+	t.assert(bytes.equal(dec.user_key, []u8("a")), "user_key matches")
+	t.equal(dec.seq, u64(10), "seq matches")
+	t.equal(dec.kind, KeyKind.put, "kind matches")
+}
+
+fn test_short_internal_separator_invariants(t *testing.T) void {
+	pairs := [][2]InternalKey{
+		{
+			InternalKey{user_key: []u8("abc"), seq: 10, kind: KeyKind.put},
+			InternalKey{user_key: []u8("aef"), seq: 20, kind: KeyKind.put},
+		},
+		{
+			InternalKey{user_key: []u8("abc"), seq: 10, kind: KeyKind.put},
+			InternalKey{user_key: []u8("abcd"), seq: 1, kind: KeyKind.delete},
+		},
+		{
+			InternalKey{user_key: []u8("same"), seq: 10, kind: KeyKind.put},
+			InternalKey{user_key: []u8("same"), seq: 5, kind: KeyKind.put},
+		},
+		{
+			InternalKey{user_key: []u8{0xff, 0xff}, seq: 3, kind: KeyKind.put},
+			InternalKey{user_key: []u8{0xff, 0xff, 0x00}, seq: 9, kind: KeyKind.put},
+		},
+	}
+
+	for _, pair := range pairs {
+		a := pair[0].encode()
+		b := pair[1].encode()
+		t.assert(compare_internal_raw(a, b) < 0, "a < b precondition")
+		sep := short_internal_separator(a, b)
+		t.assert(compare_internal_raw(a, sep) <= 0, "a <= sep")
+		t.assert(compare_internal_raw(sep, b) < 0, "sep < b")
+		succ := short_internal_successor(a)
+		t.assert(compare_internal_raw(a, succ) <= 0, "a <= succ")
+	}
+}
+
+fn test_fragment_rangedels(t *testing.T) void {
+	spans := []RangeTombstone{
+		{start: []u8("a"), end: []u8("d"), seq: 10},
+		{start: []u8("b"), end: []u8("c"), seq: 20},
+		{start: []u8("c"), end: []u8("e"), seq: 15},
+		{start: []u8("z"), end: []u8("a"), seq: 99}, // invalid, ignored
+	}
+	frag := fragment_rangedels(spans)
+	// Expected disjoint segments: [a,b)@10, [b,c)@20, [b,c)@10, [c,d)@15, [c,d)@10, [d,e)@15
+	t.equal(len(frag), 6, "fragment count")
+	t.equal(fragmented_max_seq(frag, []u8("a"), 100), u64(10), "key a")
+	t.equal(fragmented_max_seq(frag, []u8("b"), 100), u64(20), "key b at 100")
+	t.equal(fragmented_max_seq(frag, []u8("b"), 15), u64(10), "key b at 15")
+	t.equal(fragmented_max_seq(frag, []u8("c"), 100), u64(15), "key c at 100")
+	t.equal(fragmented_max_seq(frag, []u8("c"), 12), u64(10), "key c at 12")
+	t.equal(fragmented_max_seq(frag, []u8("d"), 100), u64(15), "key d at 100")
+	t.equal(fragmented_max_seq(frag, []u8("e"), 100), u64(0), "key e excluded")
+	t.equal(fragmented_max_seq(frag, []u8("0"), 100), u64(0), "key 0 before range")
+}
+
+fn test_crc32c_masking(t *testing.T) void {
+	c := crc32c([]u8("123456789"))
+	t.equal(c, u32(0xe3069283), "CRC-32C check value")
+	m := mask_crc(c)
+	t.assert(m != c, "masked differs")
+	t.equal(unmask_crc(m), c, "unmask round-trips")
+}
