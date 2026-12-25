@@ -605,10 +605,9 @@ fn (it *Iterator) advance_to_live() bool {
 		}
 
 		// First visible entry for this user_key.
-		saved_key := clone_bytes(ik.user_key)
-		rd_seq := fragmented_max_seq(it.rangedels, saved_key, it.read_seq)
+		it.cur_key = append(it.cur_key[:0], ...ik.user_key)
+		rd_seq := fragmented_max_seq(it.rangedels, it.cur_key, it.read_seq)
 		is_live := ik.kind != KeyKind.delete && rd_seq <= ik.seq
-		var saved_val []u8
 		if is_live {
 			if ik.kind == KeyKind.put_blob {
 				bh, bok := decode_blob_handle(it.merge.value())
@@ -623,16 +622,16 @@ fn (it *Iterator) advance_to_live() bool {
 					it.is_valid = false
 					return false
 				}
-				saved_val = bv
+				it.cur_val = append(it.cur_val[:0], ...bv)
 			} else {
-				saved_val = clone_bytes(it.merge.value())
+				it.cur_val = append(it.cur_val[:0], ...it.merge.value())
 			}
 		}
 
-		// Skip any older versions of saved_key so the next step starts on a fresh key.
+		// Skip any older versions of cur_key so the next step starts on a fresh key.
 		for it.merge.next() {
 			nk := internal_user_key(it.merge.key())
-			if !bytes.equal(nk, saved_key) {
+			if !bytes.equal(nk, it.cur_key) {
 				break
 			}
 		}
@@ -643,8 +642,6 @@ fn (it *Iterator) advance_to_live() bool {
 		}
 
 		if is_live {
-			it.cur_key = saved_key
-			it.cur_val = saved_val
 			it.dir = iter_dir_forward
 			it.is_valid = true
 			return true
@@ -671,13 +668,12 @@ fn (it *Iterator) retreat_to_live() bool {
 			return false
 		}
 
-		// Walk backward across all versions of target_uk (which arrive in ascending seq order),
-		// capturing the highest visible seq <= read_seq.
-		target_uk := clone_bytes(ik.user_key)
+		// Walk backward across all versions of cur_key (which arrive in ascending seq order),
+		// capturing the highest visible seq <= read_seq without allocating per key.
+		it.cur_key = append(it.cur_key[:0], ...ik.user_key)
 		has_vis := false
 		var best_seq u64 = 0
 		var best_kind KeyKind = KeyKind.delete
-		var best_raw_val []u8
 
 		for {
 			cur_ik, cok := decode_internal_key(it.merge.key())
@@ -690,12 +686,14 @@ fn (it *Iterator) retreat_to_live() bool {
 				has_vis = true
 				best_seq = cur_ik.seq
 				best_kind = cur_ik.kind
-				best_raw_val = clone_bytes(it.merge.value())
+				if best_kind != KeyKind.delete {
+					it.cur_val = append(it.cur_val[:0], ...it.merge.value())
+				}
 			}
 			if !it.merge.prev() {
 				break
 			}
-			if !bytes.equal(internal_user_key(it.merge.key()), target_uk) {
+			if !bytes.equal(internal_user_key(it.merge.key()), it.cur_key) {
 				break
 			}
 		}
@@ -706,11 +704,10 @@ fn (it *Iterator) retreat_to_live() bool {
 		}
 
 		if has_vis {
-			rd_seq := fragmented_max_seq(it.rangedels, target_uk, it.read_seq)
+			rd_seq := fragmented_max_seq(it.rangedels, it.cur_key, it.read_seq)
 			if best_kind != KeyKind.delete && rd_seq <= best_seq {
-				var val []u8
 				if best_kind == KeyKind.put_blob {
-					bh, bok := decode_blob_handle(best_raw_val)
+					bh, bok := decode_blob_handle(it.cur_val)
 					if !bok {
 						it.iter_err = err_corrupt()
 						it.is_valid = false
@@ -722,12 +719,8 @@ fn (it *Iterator) retreat_to_live() bool {
 						it.is_valid = false
 						return false
 					}
-					val = bv
-				} else {
-					val = best_raw_val
+					it.cur_val = append(it.cur_val[:0], ...bv)
 				}
-				it.cur_key = target_uk
-				it.cur_val = val
 				it.dir = iter_dir_reverse
 				it.is_valid = true
 				return true

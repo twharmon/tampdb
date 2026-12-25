@@ -154,3 +154,48 @@ fn decode_batch(raw []u8, on_op fn(u64, KeyKind, []u8, []u8) error) (u64, u32, e
 	}
 	return base_seq, count, nil
 }
+
+// Applies all operations in raw directly into mem without closure overhead.
+fn apply_batch_to_mem(raw []u8, mem *MemTable) (u64, u32, error) {
+	base_seq, count, err := batch_header(raw)
+	if err != nil {
+		return 0, 0, err
+	}
+	pos := batch_header_size
+	var seen u32 = 0
+	for pos < len(raw) {
+		kind, ok := enum_from<KeyKind>(raw[pos])
+		if !ok {
+			return 0, 0, err_corrupt()
+		}
+		pos++
+
+		klen, kn := binary.uvarint(raw[pos:])
+		if kn <= 0 || pos + kn + i64(klen) > len(raw) {
+			return 0, 0, err_corrupt()
+		}
+		pos += kn
+		key := raw[pos:pos + i64(klen)]
+		pos += i64(klen)
+
+		var val []u8
+		if kind == KeyKind.put || kind == KeyKind.range_delete || kind == KeyKind.put_blob {
+			vlen, vn := binary.uvarint(raw[pos:])
+			if vn <= 0 || pos + vn + i64(vlen) > len(raw) {
+				return 0, 0, err_corrupt()
+			}
+			pos += vn
+			val = raw[pos:pos + i64(vlen)]
+			pos += i64(vlen)
+		} else if kind != KeyKind.delete {
+			return 0, 0, err_corrupt()
+		}
+
+		mem.put_internal(key, base_seq + u64(seen), kind, val)
+		seen++
+	}
+	if seen != count {
+		return 0, 0, err_corrupt()
+	}
+	return base_seq, count, nil
+}

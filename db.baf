@@ -765,10 +765,7 @@ fn (db *DB) commit_group(group []*WriteReq) void {
 	active := db.mem
 	db.mu.unlock()
 
-	_, count, err := decode_batch(raw, (seq u64, kind KeyKind, k []u8, v []u8) error => {
-		active.put_internal(k, seq, kind, v)
-		return nil
-	})
+	_, count, err := apply_batch_to_mem(raw, active)
 	if err != nil {
 		for _, r := range accepted {
 			r.err = err

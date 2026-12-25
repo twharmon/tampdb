@@ -86,3 +86,13 @@ baf test -O
 BAF_GC_VERIFY=1 baf test
 baf bench
 ```
+
+### Pebble vs tampdb Benchmark
+
+Compare `tampdb` against CockroachDB Pebble (`v1.1.5`) across 10 common workloads (sequential/batch/concurrent-sync writes, random point hits/misses, 100-key range scans, reverse scans, 80/20 mixed R/W, and 16 KiB values) with identical keys, PRNG seeds, 64 MiB cache, 64 MiB memtable, 4 KiB blocks, 10-bit filters, and zstd on L2+:
+
+```sh
+./benchmarks/run.sh                    # uses $TMPDIR (often tmpfs on Linux)
+TMPDIR=./tmp_disk ./benchmarks/run.sh  # run on real disk filesystem
+RUNS=5 ./benchmarks/run.sh point_get_hit range_scan_100
+```

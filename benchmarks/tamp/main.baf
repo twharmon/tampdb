@@ -1,0 +1,345 @@
+import (
+	"errors"
+	"fmt"
+	"os"
+	"tampdb"
+	"task"
+	"time"
+)
+
+// Identical xorshift64* PRNG shared between Pebble and tampdb harnesses.
+type Rng struct {
+	state u64
+}
+
+fn new_rng(seed u64) Rng {
+	return Rng{state: seed}
+}
+
+fn (r *Rng) next() u64 {
+	x := r.state
+	x = x ^ (x >> 12)
+	x = x ^ (x << 25)
+	x = x ^ (x >> 27)
+	r.state = x
+	return x * 0x2545f4914f6cdd1d
+}
+
+fn (r *Rng) int_n(n i64) i64 {
+	return i64(r.next() % u64(n))
+}
+
+fn make_key(dst []u8, i i64) []u8 {
+	// Fast zero-alloc formatting of "k%015d" (16 bytes).
+	dst[0] = 'k'
+	v := i
+	for p := 15; p >= 1; p-- {
+		dst[p] = u8('0' + (v % 10))
+		v /= 10
+	}
+	return dst[:16]
+}
+
+fn make_worker_key(dst []u8, wid i64, i i64) []u8 {
+	// "w%02d-k%011d" (16 bytes)
+	dst[0] = 'w'
+	dst[1] = u8('0' + (wid / 10) % 10)
+	dst[2] = u8('0' + wid % 10)
+	dst[3] = '-'
+	dst[4] = 'k'
+	v := i
+	for p := 15; p >= 5; p-- {
+		dst[p] = u8('0' + (v % 10))
+		v /= 10
+	}
+	return dst[:16]
+}
+
+fn make_val(size i64, seed u8) []u8 {
+	b := make([]u8, size)
+	for i := 0; i < size; i++ {
+		b[i] = u8('a' + (i + i64(seed)) % 26)
+	}
+	return b
+}
+
+fn open_tamp(dir str) *tampdb.DB {
+	opts := tampdb.default_options()
+	opts.memtable_size = 64 * 1024 * 1024
+	opts.cache_size = 64 * 1024 * 1024
+	opts.block_size = 4096
+	opts.bloom_bits = 10
+	opts.compression = tampdb.Compression.zstd
+	opts.filter_policy = tampdb.FilterPolicy.hybrid
+	db, err := tampdb.open(dir, opts)
+	if err != nil {
+		panic(err.error())
+	}
+	return db
+}
+
+fn preload(db *tampdb.DB, count i64, val_size i64) void {
+	val := make_val(val_size, 1)
+	var kbuf [32]u8
+	for start := 0; start < count; start += 1000 {
+		b := tampdb.new_batch()
+		end := start + 1000
+		if end > count {
+			end = count
+		}
+		for i := start; i < end; i++ {
+			b.set(make_key(kbuf[:], i), val)
+		}
+		if err := db.apply(b, false); err != nil {
+			panic(err.error())
+		}
+	}
+	if err := db.flush(); err != nil {
+		panic(err.error())
+	}
+}
+
+fn main() void {
+	args := os.args()
+	if len(args) != 3 {
+		fmt.printf("usage: %s <workload> <dir>\n", args[0])
+		os.exit(2)
+	}
+	workload := args[1]
+	dir := args[2]
+
+	db := open_tamp(dir)
+	defer db.close()
+
+	var kbuf [32]u8
+	var ops i64 = 0
+	var elapsed_ns i64 = 0
+
+	if workload == "seq_write" {
+		ops = 100000
+		val := make_val(100, 1)
+		t0 := time.monotonic_now()
+		for i := 0; i < ops; i++ {
+			if err := db.set(make_key(kbuf[:], i), val); err != nil {
+				panic(err.error())
+			}
+		}
+		elapsed_ns = time.monotonic_now() - t0
+	} else if workload == "batch_write" {
+		ops = 100000
+		val := make_val(100, 1)
+		b := tampdb.new_batch()
+		t0 := time.monotonic_now()
+		for start := 0; start < ops; start += 100 {
+			b.reset()
+			for i := start; i < start + 100; i++ {
+				b.set(make_key(kbuf[:], i), val)
+			}
+			if err := db.apply(b, false); err != nil {
+				panic(err.error())
+			}
+		}
+		elapsed_ns = time.monotonic_now() - t0
+	} else if workload == "conc_write_sync" {
+		workers := 4
+		per_worker := 400
+		ops = workers * per_worker
+		val := make_val(100, 2)
+		t0 := time.monotonic_now()
+		err := task.scope((s task.Scope) error => {
+			db.start_background(s)
+			werr := task.scope((ws task.Scope) error => {
+				for w := 0; w < workers; w++ {
+					wid := w
+					ws.spawn(() error => {
+						var lk [32]u8
+						b := tampdb.new_batch()
+						for i := 0; i < per_worker; i++ {
+							b.reset()
+							b.set(make_worker_key(lk[:], wid, i), val)
+							try db.apply(b, true)
+						}
+						return nil
+					})
+				}
+				return nil
+			})
+			elapsed_ns = time.monotonic_now() - t0
+			_ = db.close()
+			return werr
+		})
+		if err != nil {
+			panic(err.error())
+		}
+	} else if workload == "point_get_hit" {
+		n := 100000
+		preload(db, n, 100)
+		ops = 100000
+		r := new_rng(0x5eedcafe12345678)
+		sink := 0
+		t0 := time.monotonic_now()
+		for i := 0; i < ops; i++ {
+			v, err := db.get(make_key(kbuf[:], r.int_n(n)))
+			if err != nil {
+				panic(err.error())
+			}
+			sink += len(v)
+		}
+		elapsed_ns = time.monotonic_now() - t0
+		_ = sink
+	} else if workload == "point_get_into" {
+		n := 100000
+		preload(db, n, 100)
+		ops = 100000
+		r := new_rng(0x5eedcafe12345678)
+		vbuf := make([]u8, 0, 128)
+		sink := 0
+		t0 := time.monotonic_now()
+		for i := 0; i < ops; i++ {
+			var err error
+			vbuf, err = db.get_into(make_key(kbuf[:], r.int_n(n)), vbuf)
+			if err != nil {
+				panic(err.error())
+			}
+			sink += len(vbuf)
+		}
+		elapsed_ns = time.monotonic_now() - t0
+		_ = sink
+	} else if workload == "point_get_miss" {
+		// Preload even keys 0, 2, 4, ... and query odd keys 1, 3, 5, ...
+		// so every lookup falls inside the SST key range and tests the Bloom/Ribbon filter.
+		n := 100000
+		val := make_val(100, 1)
+		for start := 0; start < n; start += 1000 {
+			b := tampdb.new_batch()
+			for i := start; i < start + 1000; i++ {
+				b.set(make_key(kbuf[:], i * 2), val)
+			}
+			if err := db.apply(b, false); err != nil {
+				panic(err.error())
+			}
+		}
+		if err := db.flush(); err != nil {
+			panic(err.error())
+		}
+		ops = 100000
+		r := new_rng(0x5eedcafe12345678)
+		t0 := time.monotonic_now()
+		for i := 0; i < ops; i++ {
+			_, err := db.get(make_key(kbuf[:], r.int_n(n) * 2 + 1))
+			if !errors.is(err, tampdb.err_not_found()) {
+				panic("expected err_not_found")
+			}
+		}
+		elapsed_ns = time.monotonic_now() - t0
+	} else if workload == "range_scan_100" {
+		n := 100000
+		preload(db, n, 100)
+		ops = 2000
+		r := new_rng(0x5eedcafe12345678)
+		sink := 0
+		t0 := time.monotonic_now()
+		for i := 0; i < ops; i++ {
+			start := r.int_n(n - 100)
+			it, err := db.scan(nil, nil)
+			if err != nil {
+				panic(err.error())
+			}
+			cnt := 0
+			for ok := it.seek(make_key(kbuf[:], start)); ok && cnt < 100; ok = it.next() {
+				sink += len(it.key()) + len(it.value())
+				cnt++
+			}
+			if err := it.close(); err != nil {
+				panic(err.error())
+			}
+		}
+		elapsed_ns = time.monotonic_now() - t0
+		_ = sink
+	} else if workload == "full_scan_rev" {
+		n := 100000
+		preload(db, n, 100)
+		ops = n
+		sink := 0
+		t0 := time.monotonic_now()
+		it, err := db.scan(nil, nil)
+		if err != nil {
+			panic(err.error())
+		}
+		cnt := 0
+		for ok := it.last(); ok; ok = it.prev() {
+			sink += len(it.key()) + len(it.value())
+			cnt++
+		}
+		if err := it.close(); err != nil {
+			panic(err.error())
+		}
+		elapsed_ns = time.monotonic_now() - t0
+		if cnt != n {
+			panic(fmt.sprintf("expected %d keys, got %d", n, cnt))
+		}
+		_ = sink
+	} else if workload == "mixed_rw_80_20" {
+		n := 50000
+		preload(db, n, 100)
+		ops = 50000
+		val := make_val(100, 7)
+		r := new_rng(0x5eedcafe12345678)
+		sink := 0
+		t0 := time.monotonic_now()
+		for i := 0; i < ops; i++ {
+			k := make_key(kbuf[:], r.int_n(n))
+			if r.int_n(5) == 0 {
+				if err := db.set(k, val); err != nil {
+					panic(err.error())
+				}
+			} else {
+				v, err := db.get(k)
+				if err != nil {
+					panic(err.error())
+				}
+				sink += len(v)
+			}
+		}
+		elapsed_ns = time.monotonic_now() - t0
+		_ = sink
+	} else if workload == "large_val_16k" {
+		n := 2000
+		ops = n * 2 + n / 2
+		v1 := make_val(16384, 3)
+		v2 := make_val(16384, 9)
+		r := new_rng(0x5eedcafe12345678)
+		sink := 0
+		t0 := time.monotonic_now()
+		for i := 0; i < n; i++ {
+			if err := db.set(make_key(kbuf[:], i), v1); err != nil {
+				panic(err.error())
+			}
+		}
+		if err := db.flush(); err != nil {
+			panic(err.error())
+		}
+		for i := 0; i < n / 2; i++ {
+			if err := db.set(make_key(kbuf[:], i), v2); err != nil {
+				panic(err.error())
+			}
+		}
+		if err := db.compact_range(nil, nil); err != nil {
+			panic(err.error())
+		}
+		for i := 0; i < n; i++ {
+			v, err := db.get(make_key(kbuf[:], r.int_n(n)))
+			if err != nil {
+				panic(err.error())
+			}
+			sink += len(v)
+		}
+		elapsed_ns = time.monotonic_now() - t0
+		_ = sink
+	} else {
+		fmt.printf("unknown workload: %s\n", workload)
+		os.exit(2)
+	}
+
+	fmt.printf("RESULT %s %d %d\n", workload, ops, elapsed_ns)
+}

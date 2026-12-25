@@ -719,13 +719,23 @@ fn (it *TableIter) load_data_block() bool {
 	if it.has_cur && it.cur_off == h.offset && it.data_it != nil {
 		return true
 	}
-	it.close_data()
-	bi, err := it.table.open_data_block(h)
-	if err != nil {
+	// Reuse existing BlockIter & its key_buf across block transitions to avoid per-block allocs.
+	var reuse *BlockIter
+	var scratch []u8
+	if it.data_it != nil {
+		reuse = it.data_it
+		scratch = reuse.key_buf
+		_ = reuse.close()
+		it.data_it = nil
+		it.has_cur = false
+	} else {
+		reuse = &BlockIter{}
+	}
+	if err := it.table.open_data_block_into(reuse, h, scratch); err != nil {
 		it.iter_err = err
 		return false
 	}
-	it.data_it = bi
+	it.data_it = reuse
 	it.cur_off = h.offset
 	it.has_cur = true
 	return true

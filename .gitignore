@@ -1,3 +1,4 @@
 .baf/
 tampdb
 *.out
+benchmarks/bin/
