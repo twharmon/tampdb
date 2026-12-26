@@ -381,6 +381,7 @@ type LookupStatus enum u8 {
 	found = 1
 	deleted = 2
 	found_blob = 3
+	found_merge = 4
 }
 
 // Finds the first node with key >= (user_key, trailer), or 0 if none (zero allocations).
@@ -420,6 +421,9 @@ fn (m *MemTable) get_opts(user_key []u8, read_seq u64, copy_val bool, dst []u8) 
 			if ik.kind == KeyKind.delete {
 				return LookupStatus.deleted, nil, ik.seq
 			}
+			if ik.kind == KeyKind.merge {
+				return LookupStatus.found_merge, nil, ik.seq
+			}
 			if !copy_val {
 				return LookupStatus.found, nil, ik.seq
 			}
@@ -433,6 +437,55 @@ fn (m *MemTable) get_opts(user_key []u8, read_seq u64, copy_val bool, dst []u8) 
 		return LookupStatus.deleted, nil, rd_seq
 	}
 	return LookupStatus.not_found, nil, 0
+}
+
+// Collects merge operands (and optional base put) for user_key at seq <= read_seq
+// from this memtable into vm (tracking the highest covering range tombstone seq).
+// Returns (vm, max_rd_seq, done, err) where done is true once a base put, point
+// delete, or covering range tombstone terminates the merge chain.
+fn (m *MemTable) collect_merge(
+	merger Merger,
+	user_key []u8,
+	read_seq u64,
+	vm ValueMerger,
+	max_rd_seq u64,
+) (ValueMerger, u64, bool, error) {
+	rd_seq := fragmented_max_seq(m.fragmented_rangedels(), user_key, read_seq)
+	if rd_seq > max_rd_seq {
+		max_rd_seq = rd_seq
+	}
+	node := m.find_ge_parts(user_key, make_trailer(read_seq, KeyKind.max_kind))
+	for node != 0 {
+		rk, rv := m.node_key_val(node)
+		ik, ok := decode_internal_key(rk)
+		if !ok || !bytes.equal(ik.user_key, user_key) {
+			break
+		}
+		if max_rd_seq > ik.seq {
+			return vm, max_rd_seq, true, nil
+		}
+		if ik.kind == KeyKind.delete {
+			return vm, max_rd_seq, true, nil
+		}
+		if ik.kind == KeyKind.put {
+			if vm == nil {
+				nvm := try merger.merge(user_key, rv)
+				return nvm, max_rd_seq, true, nil
+			}
+			try vm.merge_older(rv)
+			return vm, max_rd_seq, true, nil
+		}
+		if ik.kind == KeyKind.merge {
+			if vm == nil {
+				nvm := try merger.merge(user_key, rv)
+				vm = nvm
+			} else {
+				try vm.merge_older(rv)
+			}
+		}
+		node = m.node_next(node, 0)
+	}
+	return vm, max_rd_seq, false, nil
 }
 
 // Pull iterator over point entries in a MemTable.

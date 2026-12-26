@@ -10,6 +10,7 @@ pub type KeyKind enum u8 {
 	put = 1
 	range_delete = 2
 	put_blob = 3
+	merge = 4
 	max_kind = 255
 }
 

@@ -1,0 +1,1362 @@
+import (
+	"atomic"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math/rand"
+	"slices"
+	"strings"
+	"task"
+	"testing"
+)
+
+// --- Test Mergers ---
+
+// Zero-copy streaming i64 LE counter merger.
+type CounterMerger struct {
+	calls atomic.I64
+}
+
+type CounterValueMerger struct {
+	sum i64
+}
+
+fn decode_i64_le(b []u8) (i64, error) {
+	if len(b) != 8 {
+		return 0, errors.new("counter: expected 8 bytes")
+	}
+	return i64(binary.little_endian().u64(b)), nil
+}
+
+fn encode_i64_le(v i64) []u8 {
+	out := make([]u8, 8)
+	binary.little_endian().put_u64(out, u64(v))
+	return out
+}
+
+fn (m *CounterMerger) name() str {
+	return "counter_i64"
+}
+
+fn (m *CounterMerger) merge(_ []u8, val []u8) (ValueMerger, error) {
+	_ = m.calls.add(1)
+	v := try decode_i64_le(val)
+	return &CounterValueMerger{sum: v}, nil
+}
+
+fn (v *CounterValueMerger) merge_newer(val []u8) error {
+	d := try decode_i64_le(val)
+	v.sum += d
+	return nil
+}
+
+fn (v *CounterValueMerger) merge_older(val []u8) error {
+	d := try decode_i64_le(val)
+	v.sum += d
+	return nil
+}
+
+fn (v *CounterValueMerger) finish(_ bool) ([]u8, error) {
+	return encode_i64_le(v.sum), nil
+}
+
+// Non-commutative ordered byte-concatenation merger that strictly verifies
+// older-before-newer ordering in both merge_older and merge_newer paths, and
+// optionally tracks `includes_base` calls.
+type AppendMerger struct {
+	calls        atomic.I64
+	full_fin     atomic.I64
+	partial_fin  atomic.I64
+	mark_final   bool
+	fail_on_byte u8
+}
+
+type AppendValueMerger struct {
+	parent *AppendMerger
+	older  [][]u8 // stored in reverse chronological order (prepend via merge_older)
+	newer  [][]u8 // stored in chronological order (append via merge_newer)
+}
+
+fn (m *AppendMerger) name() str {
+	return "append"
+}
+
+fn (m *AppendMerger) merge(_ []u8, val []u8) (ValueMerger, error) {
+	_ = m.calls.add(1)
+	if m.fail_on_byte != 0 && bytes.contains(val, []u8{m.fail_on_byte}) {
+		return nil, errors.new("append: injected merge error")
+	}
+	return &AppendValueMerger{
+		parent: m,
+		newer: [][]u8{clone_bytes(val)},
+	}, nil
+}
+
+fn (v *AppendValueMerger) merge_newer(val []u8) error {
+	if v.parent.fail_on_byte != 0 && bytes.contains(val, []u8{v.parent.fail_on_byte}) {
+		return errors.new("append: injected merge_newer error")
+	}
+	v.newer = append(v.newer, clone_bytes(val))
+	return nil
+}
+
+fn (v *AppendValueMerger) merge_older(val []u8) error {
+	if v.parent.fail_on_byte != 0 && bytes.contains(val, []u8{v.parent.fail_on_byte}) {
+		return errors.new("append: injected merge_older error")
+	}
+	v.older = append(v.older, clone_bytes(val))
+	return nil
+}
+
+fn (v *AppendValueMerger) finish(includes_base bool) ([]u8, error) {
+	if includes_base {
+		_ = v.parent.full_fin.add(1)
+	} else {
+		_ = v.parent.partial_fin.add(1)
+	}
+	total := 0
+	for _, s := range v.older {
+		total += len(s)
+	}
+	for _, s := range v.newer {
+		total += len(s)
+	}
+	extra := 0
+	if v.parent.mark_final && includes_base {
+		extra = 2
+	}
+	out := make([]u8, 0, total + extra)
+	// older was pushed newest-to-oldest, so emit in reverse to produce oldest-first order.
+	for i := len(v.older) - 1; i >= 0; i-- {
+		out = append(out, ...v.older[i])
+	}
+	for _, s := range v.newer {
+		out = append(out, ...s)
+	}
+	if v.parent.mark_final && includes_base {
+		// Idempotent finalization marker: wrap in "[...]" only if not already finalized.
+		if len(out) == 0 || out[0] != '[' {
+			wrapped := make([]u8, 0, len(out) + 2)
+			wrapped = append(wrapped, '[')
+			wrapped = append(wrapped, ...out)
+			wrapped = append(wrapped, ']')
+			return wrapped, nil
+		}
+	}
+	return out, nil
+}
+
+// --- Tests ---
+
+fn test_merge_basic_counter_and_associative_helper(t *testing.T) void {
+	fs := new_mem_fs()
+	cm := &CounterMerger{}
+	db, err := open("/merge_basic", Options{fs: fs, merger: cm})
+	t.equal(err, nil, "open")
+	defer db.close()
+
+	// Merge without an existing base key.
+	t.equal(db.merge([]u8("hits"), encode_i64_le(10)), nil, "merge 10")
+	t.equal(db.merge([]u8("hits"), encode_i64_le(5)), nil, "merge 5")
+	t.equal(db.merge([]u8("hits"), encode_i64_le(-3)), nil, "merge -3")
+
+	// has() must short-circuit without invoking the merger!
+	calls_before := cm.calls.load()
+	exists, err := db.has([]u8("hits"))
+	t.equal(err, nil, "has hits")
+	t.assert(exists, "hits exists")
+	t.equal(cm.calls.load(), calls_before, "has() must not invoke merger")
+
+	val, err := db.get([]u8("hits"))
+	t.equal(err, nil, "get hits")
+	got, err := decode_i64_le(val)
+	t.equal(err, nil, "decode hits")
+	t.equal(got, 12, "10 + 5 - 3 = 12")
+
+	// get_into reuses caller buffer.
+	buf := make([]u8, 0, 32)
+	buf, err = db.get_into([]u8("hits"), buf)
+	t.equal(err, nil, "get_into hits")
+	got2, _ := decode_i64_le(buf)
+	t.equal(got2, 12, "get_into = 12")
+
+	// set() resets history; subsequent merge() builds on top of set().
+	t.equal(db.set([]u8("hits"), encode_i64_le(100)), nil, "set 100")
+	t.equal(db.merge([]u8("hits"), encode_i64_le(7)), nil, "merge 7")
+	val, err = db.get([]u8("hits"))
+	t.equal(err, nil, "get after set+merge")
+	got, _ = decode_i64_le(val)
+	t.equal(got, 107, "100 + 7 = 107")
+
+	// delete() resets history; merge() after delete starts fresh.
+	t.equal(db.delete([]u8("hits")), nil, "delete hits")
+	exists, err = db.has([]u8("hits"))
+	t.equal(err, nil, "has after delete")
+	t.assert(!exists, "hits deleted")
+	_, err = db.get([]u8("hits"))
+	t.assert(errors.is(err, err_not_found()), "get after delete returns not_found")
+
+	t.equal(db.merge([]u8("hits"), encode_i64_le(42)), nil, "merge after delete")
+	val, err = db.get([]u8("hits"))
+	t.equal(err, nil, "get after delete+merge")
+	got, _ = decode_i64_le(val)
+	t.equal(got, 42, "merge after delete starts at 42")
+
+	// Test associative_merger() helper with non-commutative concat.
+	am := associative_merger("concat", (_ []u8, older []u8, newer []u8) ([]u8, error) => {
+		out := make([]u8, 0, len(older) + len(newer))
+		out = append(out, ...older)
+		out = append(out, ...newer)
+		return out, nil
+	})
+	db2, err := open("/merge_assoc", Options{fs: fs, merger: am})
+	t.equal(err, nil, "open assoc")
+	defer db2.close()
+
+	t.equal(db2.set([]u8("s"), []u8("A")), nil, "set A")
+	t.equal(db2.merge([]u8("s"), []u8("B")), nil, "merge B")
+	t.equal(db2.merge([]u8("s"), []u8("C")), nil, "merge C")
+	t.equal(db2.flush(), nil, "flush")
+	t.equal(db2.merge([]u8("s"), []u8("D")), nil, "merge D")
+
+	sv, err := db2.get([]u8("s"))
+	t.equal(err, nil, "get s")
+	t.equal(str(sv), "ABCD", "associative order preserved")
+
+	// Reverse scan must also produce "ABCD".
+	it, err := db2.scan(nil, nil)
+	t.equal(err, nil, "scan assoc")
+	t.assert(it.last(), "last")
+	t.equal(str(it.key()), "s", "rev key")
+	t.equal(str(it.value()), "ABCD", "rev val")
+	t.equal(it.close(), nil, "close iter")
+}
+
+fn test_merge_multilayer_cross_block_and_bidirectional_scans(t *testing.T) void {
+	fs := new_mem_fs()
+	am := &AppendMerger{}
+	opts := Options{
+		fs: fs,
+		merger: am,
+		memtable_size: 4096,
+		block_size: 128, // tiny blocks so multi-version keys span data blocks
+		target_file_size: 2048,
+		base_level_bytes: 4096,
+		disable_blobs: true,
+		compression: Compression.none,
+	}
+	db, err := open("/merge_layers", opts)
+	t.equal(err, nil, "open")
+	defer db.close()
+
+	// Seed base values across multiple keys, flush & compact down to L1+.
+	t.equal(db.set([]u8("k1"), []u8("0:")), nil, "k1 base")
+	t.equal(db.set([]u8("k2"), []u8("plain")), nil, "k2 plain")
+	t.equal(db.set([]u8("k3"), []u8("base3:")), nil, "k3 base")
+	t.equal(db.set([]u8("k5"), []u8("delme")), nil, "k5 seed")
+	t.equal(db.compact_range(nil, nil), nil, "compact base")
+
+	// Flush several L0 layers with merges for k1, k3, and merge-only k4.
+	for round := 1; round <= 4; round++ {
+		tok := []u8(fmt.sprintf("%d,", round))
+		t.equal(db.merge([]u8("k1"), tok), nil, "merge k1")
+		t.equal(db.merge([]u8("k4"), tok), nil, "merge k4")
+		if round == 2 {
+			t.equal(db.delete([]u8("k3")), nil, "delete k3")
+			t.equal(db.delete([]u8("k5")), nil, "delete k5")
+		} else if round >= 3 {
+			t.equal(db.merge([]u8("k3"), tok), nil, "merge k3 post-del")
+		}
+		// Keep a snapshot open during round 3 flush so multiple versions stay un-folded
+		// across block boundaries in a single L0 SST!
+		if round == 3 {
+			s, serr := db.snapshot()
+			t.equal(serr, nil, "snap")
+			for sub := 0; sub < 10; sub++ {
+				t.equal(db.merge([]u8("k1"), []u8(fmt.sprintf("x%d,", sub))), nil, "k1 multi-block")
+			}
+			t.equal(db.flush(), nil, "flush with snap")
+			s.close()
+		} else {
+			t.equal(db.flush(), nil, "flush round")
+		}
+	}
+
+	// Add active memtable merges on top.
+	t.equal(db.merge([]u8("k1"), []u8("mem")), nil, "k1 mem")
+	t.equal(db.merge([]u8("k4"), []u8("mem")), nil, "k4 mem")
+	t.equal(db.merge([]u8("k6"), []u8("only_mem")), nil, "k6 mem")
+
+	want_k1 := "0:1,2,3,x0,x1,x2,x3,x4,x5,x6,x7,x8,x9,4,mem"
+	want_k2 := "plain"
+	want_k3 := "3,4,"
+	want_k4 := "1,2,3,4,mem"
+	want_k6 := "only_mem"
+
+	check_all := (phase str) void => {
+		v1, e1 := db.get([]u8("k1"))
+		t.equal(e1, nil, phase + " get k1")
+		t.equal(str(v1), want_k1, phase + " k1")
+
+		v2, e2 := db.get([]u8("k2"))
+		t.equal(e2, nil, phase + " get k2")
+		t.equal(str(v2), want_k2, phase + " k2")
+
+		v3, e3 := db.get([]u8("k3"))
+		t.equal(e3, nil, phase + " get k3")
+		t.equal(str(v3), want_k3, phase + " k3")
+
+		v4, e4 := db.get([]u8("k4"))
+		t.equal(e4, nil, phase + " get k4")
+		t.equal(str(v4), want_k4, phase + " k4")
+
+		_, e5 := db.get([]u8("k5"))
+		t.assert(errors.is(e5, err_not_found()), phase + " k5 deleted")
+
+		v6, e6 := db.get([]u8("k6"))
+		t.equal(e6, nil, phase + " get k6")
+		t.equal(str(v6), want_k6, phase + " k6")
+
+		// Forward scan.
+		it, ierr := db.scan(nil, nil)
+		t.equal(ierr, nil, phase + " scan")
+		var fwd []str
+		for ok := it.first(); ok; ok = it.next() {
+			fwd = append(fwd, str(it.key()) + "=" + str(it.value()))
+		}
+		t.equal(it.err(), nil, phase + " fwd err")
+		t.equal(len(fwd), 5, phase + " fwd len")
+		t.equal(fwd[0], "k1=" + want_k1, phase + " fwd 0")
+		t.equal(fwd[1], "k2=" + want_k2, phase + " fwd 1")
+		t.equal(fwd[2], "k3=" + want_k3, phase + " fwd 2")
+		t.equal(fwd[3], "k4=" + want_k4, phase + " fwd 3")
+		t.equal(fwd[4], "k6=" + want_k6, phase + " fwd 4")
+
+		// Reverse scan.
+		var rev []str
+		for ok := it.last(); ok; ok = it.prev() {
+			rev = append(rev, str(it.key()) + "=" + str(it.value()))
+		}
+		t.equal(it.err(), nil, phase + " rev err")
+		t.equal(len(rev), 5, phase + " rev len")
+		for i := 0; i < 5; i++ {
+			t.equal(rev[i], fwd[4 - i], fmt.sprintf("%s rev[%d]", phase, i))
+		}
+
+		// Direction-switching zigzag across merge keys.
+		t.assert(it.seek([]u8("k3")), phase + " seek k3")
+		t.equal(str(it.key()), "k3", phase + " zig k3")
+		t.equal(str(it.value()), want_k3, phase + " zig k3 val")
+		t.assert(it.next(), phase + " zig next k4")
+		t.equal(str(it.key()), "k4", phase + " zig k4")
+		t.equal(str(it.value()), want_k4, phase + " zig k4 val")
+		t.assert(it.prev(), phase + " zig prev k3")
+		t.equal(str(it.key()), "k3", phase + " zig back k3")
+		t.equal(str(it.value()), want_k3, phase + " zig back k3 val")
+		t.assert(it.prev(), phase + " zig prev k2")
+		t.equal(str(it.key()), "k2", phase + " zig k2")
+		t.assert(it.next(), phase + " zig next k3 again")
+		t.equal(str(it.key()), "k3", phase + " zig k3 again")
+		t.equal(str(it.value()), want_k3, phase + " zig k3 val again")
+
+		t.equal(it.close(), nil, phase + " close iter")
+	}
+
+	check_all("pre_compact")
+	t.equal(db.compact_range(nil, nil), nil, "compact all")
+	check_all("post_compact")
+	t.equal(db.verify(), nil, "verify")
+}
+
+fn test_merge_with_rangedel_interleaving(t *testing.T) void {
+	fs := new_mem_fs()
+	am := &AppendMerger{}
+	db, err := open("/merge_rd", Options{
+		fs: fs,
+		merger: am,
+		memtable_size: 4096,
+		block_size: 256,
+		disable_blobs: true,
+	})
+	t.equal(err, nil, "open")
+	defer db.close()
+
+	// Case 1: put -> rangedel -> merge all in SAME memtable.
+	t.equal(db.set([]u8("a"), []u8("old_a:")), nil, "set a")
+	t.equal(db.set([]u8("b"), []u8("old_b:")), nil, "set b")
+	t.equal(db.delete_range([]u8("a"), []u8("c")), nil, "rd [a, c)")
+	t.equal(db.merge([]u8("a"), []u8("new_a")), nil, "merge a post-rd")
+
+	va, err := db.get([]u8("a"))
+	t.equal(err, nil, "get a same-mem")
+	t.equal(str(va), "new_a", "a must NOT include old_a before rangedel")
+	has_a, err := db.has([]u8("a"))
+	t.equal(err, nil, "has a")
+	t.assert(has_a, "a exists")
+	has_b, err := db.has([]u8("b"))
+	t.equal(err, nil, "has b")
+	t.assert(!has_b, "b deleted by rangedel")
+
+	// Flush so L0 has [a: new_a, rd [a,c)].
+	t.equal(db.flush(), nil, "flush 1")
+
+	// Case 2: across layers! Put c in L0, flush; rangedel [c, e) in L0, flush; merge c in active mem!
+	t.equal(db.set([]u8("c"), []u8("old_c:")), nil, "set c")
+	t.equal(db.merge([]u8("c"), []u8("m1:")), nil, "merge c m1")
+	t.equal(db.flush(), nil, "flush 2")
+
+	t.equal(db.delete_range([]u8("c"), []u8("e")), nil, "rd [c, e)")
+	t.equal(db.flush(), nil, "flush 3 (rd-only SST)")
+
+	t.equal(db.merge([]u8("c"), []u8("post_rd_c")), nil, "merge c post-rd")
+	t.equal(db.merge([]u8("d"), []u8("post_rd_d")), nil, "merge d post-rd")
+
+	check := (tag str) void => {
+		v, e := db.get([]u8("a"))
+		t.equal(e, nil, tag + " get a")
+		t.equal(str(v), "new_a", tag + " a")
+
+		_, e = db.get([]u8("b"))
+		t.assert(errors.is(e, err_not_found()), tag + " b deleted")
+
+		v, e = db.get([]u8("c"))
+		t.equal(e, nil, tag + " get c")
+		t.equal(str(v), "post_rd_c", tag + " c must stop at L0 rangedel")
+
+		v, e = db.get([]u8("d"))
+		t.equal(e, nil, tag + " get d")
+		t.equal(str(v), "post_rd_d", tag + " d")
+
+		it, _ := db.scan(nil, nil)
+		var fwd []str
+		for ok := it.first(); ok; ok = it.next() {
+			fwd = append(fwd, str(it.key()) + "=" + str(it.value()))
+		}
+		t.equal(len(fwd), 3, tag + " fwd len")
+		t.equal(fwd[0], "a=new_a", tag + " fwd a")
+		t.equal(fwd[1], "c=post_rd_c", tag + " fwd c")
+		t.equal(fwd[2], "d=post_rd_d", tag + " fwd d")
+
+		var rev []str
+		for ok := it.last(); ok; ok = it.prev() {
+			rev = append(rev, str(it.key()) + "=" + str(it.value()))
+		}
+		t.equal(len(rev), 3, tag + " rev len")
+		t.equal(rev[0], "d=post_rd_d", tag + " rev d")
+		t.equal(rev[1], "c=post_rd_c", tag + " rev c")
+		t.equal(rev[2], "a=new_a", tag + " rev a")
+		t.equal(it.close(), nil, tag + " close")
+	}
+
+	check("before_compact")
+	t.equal(db.compact_range(nil, nil), nil, "compact")
+	check("after_compact")
+
+	// Case 3: rangedel AFTER merge hides the merge completely (including has()).
+	t.equal(db.delete_range([]u8("a"), []u8("z")), nil, "wipe all")
+	has_c, err := db.has([]u8("c"))
+	t.equal(err, nil, "has c after wipe")
+	t.assert(!has_c, "c wiped")
+	t.equal(db.compact_range(nil, nil), nil, "compact after wipe")
+	t.equal(db.verify(), nil, "verify")
+}
+
+fn test_merge_with_blobs_and_blob_gc(t *testing.T) void {
+	fs := new_mem_fs()
+	am := &AppendMerger{}
+	opts := Options{
+		fs: fs,
+		merger: am,
+		memtable_size: 4096,
+		block_size: 256,
+		blob_threshold: 64,
+		blob_gc_ratio: 0.25,
+		compression: Compression.zstd,
+		target_file_size: 4096,
+		base_level_bytes: 8192,
+	}
+	db, err := open("/merge_blobs", opts)
+	t.equal(err, nil, "open")
+	defer db.close()
+
+	// 1. Large base put -> stored in a .blob file on flush.
+	big_base := strings.repeat("B", 100)
+	t.equal(db.set([]u8("blob_k"), []u8(big_base)), nil, "set big_base")
+	t.equal(db.flush(), nil, "flush blob base")
+	st1 := db.stats()
+	t.assert(st1.blob_files >= 1, "blob file created for base")
+
+	// 2. Merge small deltas on top of put_blob base.
+	t.equal(db.merge([]u8("blob_k"), []u8(":d1")), nil, "merge d1")
+	t.equal(db.merge([]u8("blob_k"), []u8(":d2")), nil, "merge d2")
+
+	// has() should short-circuit without calling merger or reading blob!
+	calls_before := am.calls.load()
+	ok_has, err := db.has([]u8("blob_k"))
+	t.equal(err, nil, "has blob_k")
+	t.assert(ok_has, "blob_k exists")
+	t.equal(am.calls.load(), calls_before, "has() skipped merger on blob+merge")
+
+	// Read before compaction resolves put_blob + merges.
+	want_blob := big_base + ":d1:d2"
+	v, err := db.get([]u8("blob_k"))
+	t.equal(err, nil, "get blob_k pre-compact")
+	t.equal(str(v), want_blob, "blob_k pre-compact val")
+
+	// 3. Many small merges that grow >= blob_threshold on compaction.
+	var want_grown str = ""
+	for i := 0; i < 10; i++ {
+		chunk := fmt.sprintf("chunk-%02d;", i)
+		want_grown += chunk
+		t.equal(db.merge([]u8("grow_k"), []u8(chunk)), nil, "merge grow_k")
+		if i == 4 {
+			t.equal(db.flush(), nil, "mid flush grow_k")
+		}
+	}
+
+	// Compact everything: blob_k's old blob should be discarded and replaced by new merged blob;
+	// grow_k's full-merged result (>= 64 bytes) should become a put_blob!
+	t.equal(db.compact_range(nil, nil), nil, "compact range")
+	t.equal(db.compact_blobs(), nil, "compact blobs")
+
+	v1, err := db.get([]u8("blob_k"))
+	t.equal(err, nil, "get blob_k post-compact")
+	t.equal(str(v1), want_blob, "blob_k post-compact val")
+
+	v2, err := db.get([]u8("grow_k"))
+	t.equal(err, nil, "get grow_k post-compact")
+	t.equal(str(v2), want_grown, "grow_k post-compact val")
+
+	// Reverse scan check over blob-backed merged values.
+	it, err := db.scan(nil, nil)
+	t.equal(err, nil, "scan")
+	t.assert(it.last(), "last")
+	t.equal(str(it.key()), "grow_k", "rev 0 key")
+	t.equal(str(it.value()), want_grown, "rev 0 val")
+	t.assert(it.prev(), "prev")
+	t.equal(str(it.key()), "blob_k", "rev 1 key")
+	t.equal(str(it.value()), want_blob, "rev 1 val")
+	t.equal(it.close(), nil, "close iter")
+
+	t.equal(db.verify(), nil, "verify blob accounting after merge compaction")
+}
+
+fn test_merge_includes_base_flag_and_partial_vs_full_compaction(t *testing.T) void {
+	fs := new_mem_fs()
+	am := &AppendMerger{mark_final: true}
+	opts := Options{
+		fs: fs,
+		merger: am,
+		memtable_size: 64 * 1024,
+		block_size: 512,
+		disable_blobs: true,
+		compression: Compression.none,
+	}
+	db, err := open("/merge_inc_base", opts)
+	t.equal(err, nil, "open")
+	defer db.close()
+
+	// Write a base key and push it to L1 so L0 merges have overlap below.
+	t.equal(db.set([]u8("k"), []u8("base")), nil, "set base")
+	t.equal(db.compact_range(nil, nil), nil, "push base down")
+
+	// Write two merges in one memtable and flush -> flush must call finish(false) (partial merge),
+	// NOT finish(true), because lower levels may hold a base value!
+	partial_before := am.partial_fin.load()
+	full_before := am.full_fin.load()
+	t.equal(db.merge([]u8("k"), []u8("+1")), nil, "merge +1")
+	t.equal(db.merge([]u8("k"), []u8("+2")), nil, "merge +2")
+	t.equal(db.flush(), nil, "flush partial merges")
+	t.assert(am.partial_fin.load() > partial_before, "flush performed partial merge with includes_base=false")
+	t.equal(am.full_fin.load(), full_before, "flush must NOT full-merge without base/tombstone")
+
+	// Point read merges partial operand on top of base and calls finish(true) -> "[base+1+2]".
+	v, err := db.get([]u8("k"))
+	t.equal(err, nil, "get k")
+	t.equal(str(v), "[base+1+2]", "full read produces finalized value")
+
+	// Full compaction merges into base -> finish(true) emits put "[base+1+2]".
+	t.equal(db.compact_range(nil, nil), nil, "full compact")
+	v2, err := db.get([]u8("k"))
+	t.equal(err, nil, "get k post-compact")
+	t.equal(str(v2), "[base+1+2]", "post-compact value identical")
+	t.equal(db.verify(), nil, "verify")
+}
+
+fn test_merge_snapshots_across_flush_and_compaction(t *testing.T) void {
+	fs := new_mem_fs()
+	cm := &CounterMerger{}
+	db, err := open("/merge_snaps", Options{
+		fs: fs,
+		merger: cm,
+		memtable_size: 2048,
+		block_size: 256,
+		disable_blobs: true,
+	})
+	t.equal(err, nil, "open")
+	defer db.close()
+
+	t.equal(db.merge([]u8("c"), encode_i64_le(10)), nil, "+10")
+	s1, err := db.snapshot()
+	t.equal(err, nil, "s1")
+
+	t.equal(db.merge([]u8("c"), encode_i64_le(20)), nil, "+20")
+	s2, err := db.snapshot()
+	t.equal(err, nil, "s2")
+
+	t.equal(db.delete([]u8("c")), nil, "del")
+	s3, err := db.snapshot()
+	t.equal(err, nil, "s3")
+
+	t.equal(db.merge([]u8("c"), encode_i64_le(5)), nil, "+5 post-del")
+	s4, err := db.snapshot()
+	t.equal(err, nil, "s4")
+
+	t.equal(db.merge([]u8("c"), encode_i64_le(7)), nil, "+7")
+
+	// Flush and compact while ALL snapshots are open!
+	t.equal(db.compact_range(nil, nil), nil, "compact with snaps open")
+
+	check_snap := (s *Snapshot, want i64, expect_missing bool, label str) void => {
+		v, gerr := s.get([]u8("c"))
+		if expect_missing {
+			t.assert(errors.is(gerr, err_not_found()), label + " missing")
+			return
+		}
+		t.equal(gerr, nil, label + " get")
+		got, _ := decode_i64_le(v)
+		t.equal(got, want, label + " val")
+	}
+
+	check_snap(s1, 10, false, "s1")
+	check_snap(s2, 30, false, "s2")
+	check_snap(s3, 0, true, "s3")
+	check_snap(s4, 5, false, "s4")
+
+	live_v, err := db.get([]u8("c"))
+	t.equal(err, nil, "live get")
+	live_i, _ := decode_i64_le(live_v)
+	t.equal(live_i, 12, "live = 5 + 7 = 12")
+
+	s1.close()
+	s2.close()
+	s3.close()
+	s4.close()
+
+	t.equal(db.compact_range(nil, nil), nil, "compact after snaps closed")
+	live_v2, err := db.get([]u8("c"))
+	t.equal(err, nil, "live get post-close")
+	live_i2, _ := decode_i64_le(live_v2)
+	t.equal(live_i2, 12, "live still 12")
+	t.equal(db.verify(), nil, "verify")
+}
+
+fn test_merge_transactions_ryow_and_concurrent_blind_merges(t *testing.T) void {
+	fs := new_mem_fs()
+	cm := &CounterMerger{}
+	db, err := open("/merge_tx", Options{fs: fs, merger: cm})
+	t.equal(err, nil, "open")
+	defer db.close()
+
+	t.equal(db.set([]u8("cnt"), encode_i64_le(100)), nil, "seed cnt=100")
+
+	// 1. Read-your-own-writes in Tx: get, get_into, has, scan (fwd & rev).
+	tx, err := db.begin()
+	t.equal(err, nil, "begin")
+	defer tx.rollback()
+
+	t.equal(tx.merge([]u8("cnt"), encode_i64_le(25)), nil, "tx merge +25")
+	t.equal(tx.merge([]u8("cnt"), encode_i64_le(15)), nil, "tx merge +15")
+	t.equal(tx.merge([]u8("fresh"), encode_i64_le(9)), nil, "tx merge fresh +9")
+
+	v, err := tx.get([]u8("cnt"))
+	t.equal(err, nil, "tx get cnt")
+	got, _ := decode_i64_le(v)
+	t.equal(got, 140, "tx sees 100 + 25 + 15 = 140")
+
+	buf, err := tx.get_into([]u8("cnt"), make([]u8, 0, 16))
+	t.equal(err, nil, "tx get_into cnt")
+	got_into, _ := decode_i64_le(buf)
+	t.equal(got_into, 140, "tx get_into sees 140")
+
+	has_fresh, err := tx.has([]u8("fresh"))
+	t.equal(err, nil, "tx has fresh")
+	t.assert(has_fresh, "tx has fresh")
+
+	// Scan forward & reverse in Tx.
+	it, err := tx.scan(nil, nil)
+	t.equal(err, nil, "tx scan")
+	t.assert(it.first(), "fwd first")
+	t.equal(str(it.key()), "cnt", "fwd 0 key")
+	g0, _ := decode_i64_le(it.value())
+	t.equal(g0, 140, "fwd 0 val")
+	t.assert(it.next(), "fwd next")
+	t.equal(str(it.key()), "fresh", "fwd 1 key")
+	g1, _ := decode_i64_le(it.value())
+	t.equal(g1, 9, "fwd 1 val")
+
+	t.assert(it.last(), "rev last")
+	t.equal(str(it.key()), "fresh", "rev 0 key")
+	r0, _ := decode_i64_le(it.value())
+	t.equal(r0, 9, "rev 0 val")
+	t.assert(it.prev(), "rev prev")
+	t.equal(str(it.key()), "cnt", "rev 1 key")
+	r1, _ := decode_i64_le(it.value())
+	t.equal(r1, 140, "rev 1 val")
+	t.equal(it.close(), nil, "close tx iter")
+
+	// Tx delete_range + merge in local_mem must NOT include DB base!
+	t.equal(tx.delete_range([]u8("c"), []u8("d")), nil, "tx rd [c, d)")
+	t.equal(tx.merge([]u8("cnt"), encode_i64_le(3)), nil, "tx merge post-rd")
+	v_rd, err := tx.get([]u8("cnt"))
+	t.equal(err, nil, "tx get post-rd")
+	got_rd, _ := decode_i64_le(v_rd)
+	t.equal(got_rd, 3, "tx rangedel cut off DB base 100")
+
+	// Rollback leaves DB untouched at 100.
+	tx.rollback()
+	db_v, err := db.get([]u8("cnt"))
+	t.equal(err, nil, "db get after rollback")
+	db_i, _ := decode_i64_le(db_v)
+	t.equal(db_i, 100, "db still 100 after rollback")
+
+	// 2. Concurrent blind tx.merge() transactions on the SAME key must NEVER conflict!
+	workers := 8
+	per_worker := 25
+	var conflicts atomic.I64
+	run_err := task.scope((s task.Scope) error => {
+		for w := 0; w < workers; w++ {
+			s.spawn(() error => {
+				for i := 0; i < per_worker; i++ {
+					cerr := db.update((t2 *Tx) error => t2.merge([]u8("cnt"), encode_i64_le(1)))
+					if cerr != nil {
+						if errors.is(cerr, err_conflict()) {
+							_ = conflicts.add(1)
+						}
+						return cerr
+					}
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	t.equal(run_err, nil, "concurrent blind tx merges")
+	t.equal(conflicts.load(), 0, "zero conflicts for blind merges")
+
+	db_v2, err := db.get([]u8("cnt"))
+	t.equal(err, nil, "db get after concurrent blind merges")
+	db_i2, _ := decode_i64_le(db_v2)
+	t.equal(db_i2, 100 + workers * per_worker, "exact counter sum")
+
+	// 3. A transaction that READS cnt MUST conflict if a concurrent merge commits!
+	tx_r, err := db.begin()
+	t.equal(err, nil, "begin reader tx")
+	_, err = tx_r.get([]u8("cnt"))
+	t.equal(err, nil, "reader tx get cnt")
+	t.equal(db.merge([]u8("cnt"), encode_i64_le(5)), nil, "concurrent db.merge")
+	t.equal(tx_r.set([]u8("other"), []u8("x")), nil, "reader tx write")
+	t.assert(errors.is(tx_r.commit(), err_conflict()), "reader tx conflicts with concurrent merge")
+}
+
+fn test_merge_errors_no_merger_and_crash_recovery(t *testing.T) void {
+	fs := new_mem_fs()
+
+	// 1. Without Options.merger, merge operations fail cleanly with err_no_merger().
+	db_no, err := open("/no_merger", Options{fs: fs})
+	t.equal(err, nil, "open without merger")
+	t.assert(errors.is(db_no.merge([]u8("k"), []u8("v")), err_no_merger()), "db.merge without merger")
+
+	b := new_batch()
+	b.merge([]u8("k"), []u8("v"))
+	t.assert(errors.is(db_no.apply(b, false), err_no_merger()), "apply merge batch without merger")
+
+	tx, err := db_no.begin()
+	t.equal(err, nil, "begin")
+	t.assert(errors.is(tx.merge([]u8("k"), []u8("v")), err_no_merger()), "tx.merge without merger")
+	tx.rollback()
+	t.equal(db_no.close(), nil, "close db_no")
+
+	// 2. Write merges with a merger (sync_writes=true), crash-snapshot WAL (before flush) & reopen.
+	am := &AppendMerger{}
+	db, err := open("/merge_recover", Options{fs: fs, merger: am, sync_writes: true})
+	t.equal(err, nil, "open with merger")
+	t.equal(db.set([]u8("k"), []u8("a")), nil, "set a")
+	t.equal(db.merge([]u8("k"), []u8("b")), nil, "merge b")
+	t.equal(db.flush(), nil, "flush ab")
+	t.equal(db.merge([]u8("k"), []u8("c")), nil, "merge c in WAL")
+	t.equal(db.merge([]u8("k"), []u8("d")), nil, "merge d in WAL")
+
+	// Take a crash snapshot BEFORE close() while c and d are only in the WAL!
+	crash_fs := fs.crash_snapshot()
+	t.equal(db.close(), nil, "close original")
+
+	// Reopening crash_fs WITHOUT a merger must report err_no_merger() on read/scan/compact!
+	db_wrong, err := open("/merge_recover", Options{fs: crash_fs})
+	t.equal(err, nil, "reopen without merger")
+	_, gerr := db_wrong.get([]u8("k"))
+	t.assert(errors.is(gerr, err_no_merger()), "get without merger returns err_no_merger")
+	_, herr := db_wrong.has([]u8("k"))
+	t.assert(errors.is(herr, err_no_merger()), "has without merger returns err_no_merger")
+	it, ierr := db_wrong.scan(nil, nil)
+	t.equal(ierr, nil, "scan opens")
+	t.assert(!it.first(), "scan stops on merge without merger")
+	t.assert(errors.is(it.err(), err_no_merger()), "scan err is err_no_merger")
+	_ = it.close()
+	t.equal(db_wrong.close(), nil, "close db_wrong")
+
+	// Reopening crash_fs WITH the merger recovers all WAL + SST merges cleanly!
+	db_ok, err := open("/merge_recover", Options{fs: crash_fs, merger: am})
+	t.equal(err, nil, "reopen with merger")
+	v, err := db_ok.get([]u8("k"))
+	t.equal(err, nil, "get after crash recovery")
+	t.equal(str(v), "abcd", "WAL + SST merges recovered")
+	t.equal(db_ok.verify(), nil, "verify recovered")
+	t.equal(db_ok.close(), nil, "close db_ok")
+
+	// 3. ValueMerger returning an application error propagates cleanly.
+	bad_am := &AppendMerger{fail_on_byte: '!'}
+	db_err, err := open("/merge_err", Options{fs: fs, merger: bad_am})
+	t.equal(err, nil, "open bad_am")
+	defer db_err.close()
+
+	t.equal(db_err.set([]u8("k"), []u8("ok")), nil, "set ok")
+	t.equal(db_err.merge([]u8("k"), []u8("bad!")), nil, "merge bad!")
+	_, gerr2 := db_err.get([]u8("k"))
+	t.assert(gerr2 != nil, "get propagates merger error")
+
+	it2, err := db_err.scan(nil, nil)
+	t.equal(err, nil, "scan bad_am")
+	t.assert(!it2.first(), "fwd scan stops on merger error")
+	t.assert(it2.err() != nil, "fwd scan records merger error")
+	_ = it2.close()
+
+	it3, err := db_err.scan(nil, nil)
+	t.equal(err, nil, "rev scan bad_am")
+	t.assert(!it3.last(), "rev scan stops on merger error")
+	t.assert(it3.err() != nil, "rev scan records merger error")
+	_ = it3.close()
+}
+
+// --- Metamorphic Differential Oracle Test with Merges ---
+
+type MergeMetaOpKind enum u8 {
+	set = 0
+	merge = 1
+	del = 2
+	del_range = 3
+	batch = 4
+	get = 5
+	get_into = 6
+	has = 7
+	scan_fwd = 8
+	scan_rev = 9
+	scan_zigzag = 10
+	flush = 11
+	compact = 12
+	compact_blobs = 13
+	snap_open = 14
+	snap_get = 15
+	snap_close = 16
+	tx_commit = 17
+	tx_rollback = 18
+	reopen = 19
+}
+
+type MergeMetaOp struct {
+	kind    MergeMetaOpKind
+	k1      str
+	k2      str
+	val     []u8
+	val2    []u8
+	snap_id i64
+}
+
+fn gen_merge_meta_trace(seed u64, num_ops i64) []MergeMetaOp {
+	rng := rand.seeded(seed)
+	key_space := 32
+	mk_key := (idx i64) str => fmt.sprintf("mk-%03d", idx)
+	mk_val := (tag i64, big bool) []u8 => {
+		if big {
+			return []u8(fmt.sprintf("B%04d:", tag) + strings.repeat("x", 80 + (tag % 60)))
+		}
+		return []u8(fmt.sprintf("v%03d;", tag))
+	}
+	mk_delta := (tag i64) []u8 => []u8(fmt.sprintf("+%03d;", tag))
+
+	ops := make([]MergeMetaOp, 0, num_ops)
+	live_snaps := 0
+	for step := 0; step < num_ops; step++ {
+		r := i64(rng.next_u64() % 100)
+		k1 := mk_key(i64(rng.next_u64() % u64(key_space)))
+		k2 := mk_key(i64(rng.next_u64() % u64(key_space)))
+		big := (rng.next_u64() % 4) == 0
+
+		if r < 14 {
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.set, k1: k1, val: mk_val(step, big)})
+		} else if r < 34 {
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.merge, k1: k1, val: mk_delta(step)})
+		} else if r < 41 {
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.del, k1: k1})
+		} else if r < 46 {
+			lo := k1
+			hi := k2
+			if lo > hi {
+				lo, hi = hi, lo
+			}
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.del_range, k1: lo, k2: hi})
+		} else if r < 53 {
+			ops = append(ops, MergeMetaOp{
+				kind: MergeMetaOpKind.batch,
+				k1: k1,
+				k2: k2,
+				val: mk_val(step * 2, big),
+				val2: mk_delta(step * 2 + 1),
+			})
+		} else if r < 62 {
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.get, k1: k1})
+		} else if r < 67 {
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.get_into, k1: k1})
+		} else if r < 72 {
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.has, k1: k1})
+		} else if r < 77 {
+			lo := k1
+			hi := k2
+			if lo > hi {
+				lo, hi = hi, lo
+			}
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.scan_fwd, k1: lo, k2: hi})
+		} else if r < 82 {
+			lo := k1
+			hi := k2
+			if lo > hi {
+				lo, hi = hi, lo
+			}
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.scan_rev, k1: lo, k2: hi})
+		} else if r < 85 {
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.scan_zigzag, k1: k1})
+		} else if r < 88 {
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.flush})
+		} else if r < 90 {
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.compact})
+		} else if r < 91 {
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.compact_blobs})
+		} else if r < 93 && live_snaps < 4 {
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.snap_open})
+			live_snaps++
+		} else if r < 95 && live_snaps > 0 {
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.snap_get, k1: k1, snap_id: i64(rng.next_u64() % u64(live_snaps))})
+		} else if r < 96 && live_snaps > 0 {
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.snap_close, snap_id: 0})
+			live_snaps--
+		} else if r < 98 {
+			ops = append(ops, MergeMetaOp{
+				kind: MergeMetaOpKind.tx_commit,
+				k1: k1,
+				k2: k2,
+				val: mk_delta(step),
+			})
+		} else if r < 99 {
+			ops = append(ops, MergeMetaOp{
+				kind: MergeMetaOpKind.tx_rollback,
+				k1: k1,
+				val: mk_delta(step),
+			})
+		} else {
+			ops = append(ops, MergeMetaOp{kind: MergeMetaOpKind.reopen})
+			live_snaps = 0
+		}
+	}
+	return ops
+}
+
+fn run_merge_meta_oracle(ops []MergeMetaOp) []str {
+	model := make(map[str]str)
+	var snaps []map[str]str
+	var out []str
+
+	merge_str := (m map[str]str, k str, delta str) void => {
+		if cur, ok := m[k]; ok {
+			m[k] = cur + delta
+		} else {
+			m[k] = delta
+		}
+	}
+
+	sorted_range := (m map[str]str, lo str, hi str) []str => {
+		var ks []str
+		for k := range m {
+			if (lo == "" || k >= lo) && (hi == "" || k < hi) {
+				ks = append(ks, k)
+			}
+		}
+		slices.sort(ks)
+		return ks
+	}
+
+	for _, op := range ops {
+		if op.kind == MergeMetaOpKind.set {
+			model[op.k1] = str(op.val)
+		} else if op.kind == MergeMetaOpKind.merge {
+			merge_str(model, op.k1, str(op.val))
+		} else if op.kind == MergeMetaOpKind.del {
+			delete(model, op.k1)
+		} else if op.kind == MergeMetaOpKind.del_range {
+			if op.k1 < op.k2 {
+				var victim []str
+				for k := range model {
+					if k >= op.k1 && k < op.k2 {
+						victim = append(victim, k)
+					}
+				}
+				for _, k := range victim {
+					delete(model, k)
+				}
+			}
+		} else if op.kind == MergeMetaOpKind.batch {
+			model[op.k1] = str(op.val)
+			merge_str(model, op.k2, str(op.val2))
+		} else if op.kind == MergeMetaOpKind.get || op.kind == MergeMetaOpKind.get_into {
+			if v, ok := model[op.k1]; ok {
+				out = append(out, "G:" + op.k1 + "=" + v)
+			} else {
+				out = append(out, "G:" + op.k1 + "=NONE")
+			}
+		} else if op.kind == MergeMetaOpKind.has {
+			if _, ok := model[op.k1]; ok {
+				out = append(out, "H:" + op.k1 + "=1")
+			} else {
+				out = append(out, "H:" + op.k1 + "=0")
+			}
+		} else if op.kind == MergeMetaOpKind.scan_fwd {
+			ks := sorted_range(model, op.k1, op.k2)
+			var parts []str
+			for _, k := range ks {
+				parts = append(parts, k + "=" + model[k])
+			}
+			out = append(out, "F:" + strings.join(parts, "|"))
+		} else if op.kind == MergeMetaOpKind.scan_rev {
+			ks := sorted_range(model, op.k1, op.k2)
+			var parts []str
+			for i := len(ks) - 1; i >= 0; i-- {
+				parts = append(parts, ks[i] + "=" + model[ks[i]])
+			}
+			out = append(out, "R:" + strings.join(parts, "|"))
+		} else if op.kind == MergeMetaOpKind.scan_zigzag {
+			ks := sorted_range(model, "", "")
+			idx := -1
+			for i, k := range ks {
+				if k >= op.k1 {
+					idx = i
+					break
+				}
+			}
+			var parts []str
+			if idx >= 0 {
+				parts = append(parts, ks[idx] + "=" + model[ks[idx]])
+				if idx + 1 < len(ks) {
+					idx++
+					parts = append(parts, ks[idx] + "=" + model[ks[idx]])
+					if idx - 1 >= 0 {
+						idx--
+						parts = append(parts, ks[idx] + "=" + model[ks[idx]])
+					}
+				}
+			}
+			out = append(out, "Z:" + strings.join(parts, "|"))
+		} else if op.kind == MergeMetaOpKind.snap_open {
+			cp := make(map[str]str)
+			for k, v := range model {
+				cp[k] = v
+			}
+			snaps = append(snaps, cp)
+		} else if op.kind == MergeMetaOpKind.snap_get {
+			if op.snap_id < len(snaps) {
+				if v, ok := snaps[op.snap_id][op.k1]; ok {
+					out = append(out, "SG:" + op.k1 + "=" + v)
+				} else {
+					out = append(out, "SG:" + op.k1 + "=NONE")
+				}
+			}
+		} else if op.kind == MergeMetaOpKind.snap_close {
+			if op.snap_id < len(snaps) {
+				snaps = slices.delete(snaps, op.snap_id, op.snap_id + 1)
+			}
+		} else if op.kind == MergeMetaOpKind.tx_commit {
+			merge_str(model, op.k1, str(op.val))
+			if v, ok := model[op.k1]; ok {
+				out = append(out, "TX:" + op.k1 + "=" + v)
+			}
+			if op.k2 != op.k1 {
+				merge_str(model, op.k2, str(op.val))
+			}
+		} else if op.kind == MergeMetaOpKind.reopen {
+			snaps = nil
+		}
+	}
+	return out
+}
+
+fn run_merge_meta_db(t *testing.T, name str, base_opts Options, use_bg bool, ops []MergeMetaOp) []str {
+	fs := new_mem_fs()
+	am := &AppendMerger{}
+	opts := base_opts
+	opts.fs = fs
+	opts.merger = am
+
+	var out []str
+	var dst []u8
+	run_body := (bg_scope *task.Scope) error => {
+		db, err := open("/merge_meta_" + name, opts)
+		t.equal(err, nil, name + " open")
+		if bg_scope != nil {
+			db.start_background(*bg_scope)
+		}
+		var snaps []*Snapshot
+
+		close_snaps := () void => {
+			for _, s := range snaps {
+				s.close()
+			}
+			snaps = nil
+		}
+
+		for step, op := range ops {
+			if op.kind == MergeMetaOpKind.set {
+				t.equal(db.set([]u8(op.k1), op.val), nil, fmt.sprintf("%s[%d] set", name, step))
+			} else if op.kind == MergeMetaOpKind.merge {
+				t.equal(db.merge([]u8(op.k1), op.val), nil, fmt.sprintf("%s[%d] merge", name, step))
+			} else if op.kind == MergeMetaOpKind.del {
+				t.equal(db.delete([]u8(op.k1)), nil, fmt.sprintf("%s[%d] del", name, step))
+			} else if op.kind == MergeMetaOpKind.del_range {
+				t.equal(db.delete_range([]u8(op.k1), []u8(op.k2)), nil, fmt.sprintf("%s[%d] rd", name, step))
+			} else if op.kind == MergeMetaOpKind.batch {
+				b := new_batch()
+				b.set([]u8(op.k1), op.val)
+				b.merge([]u8(op.k2), op.val2)
+				t.equal(db.apply(b, false), nil, fmt.sprintf("%s[%d] batch", name, step))
+			} else if op.kind == MergeMetaOpKind.get {
+				v, gerr := db.get([]u8(op.k1))
+				if gerr != nil {
+					t.assert(errors.is(gerr, err_not_found()), fmt.sprintf("%s[%d] get err", name, step))
+					out = append(out, "G:" + op.k1 + "=NONE")
+				} else {
+					out = append(out, "G:" + op.k1 + "=" + str(v))
+				}
+			} else if op.kind == MergeMetaOpKind.get_into {
+				var gerr error
+				dst, gerr = db.get_into([]u8(op.k1), dst)
+				if gerr != nil {
+					t.assert(errors.is(gerr, err_not_found()), fmt.sprintf("%s[%d] get_into err", name, step))
+					out = append(out, "G:" + op.k1 + "=NONE")
+				} else {
+					out = append(out, "G:" + op.k1 + "=" + str(dst))
+				}
+			} else if op.kind == MergeMetaOpKind.has {
+				ok, herr := db.has([]u8(op.k1))
+				t.equal(herr, nil, fmt.sprintf("%s[%d] has err", name, step))
+				if ok {
+					out = append(out, "H:" + op.k1 + "=1")
+				} else {
+					out = append(out, "H:" + op.k1 + "=0")
+				}
+			} else if op.kind == MergeMetaOpKind.scan_fwd {
+				var lo []u8
+				var hi []u8
+				if op.k1 != "" {
+					lo = []u8(op.k1)
+				}
+				if op.k2 != "" {
+					hi = []u8(op.k2)
+				}
+				it, ierr := db.scan(lo, hi)
+				t.equal(ierr, nil, fmt.sprintf("%s[%d] scan_fwd", name, step))
+				var parts []str
+				for ok := it.first(); ok; ok = it.next() {
+					parts = append(parts, str(it.key()) + "=" + str(it.value()))
+				}
+				t.equal(it.err(), nil, fmt.sprintf("%s[%d] scan_fwd err", name, step))
+				t.equal(it.close(), nil, fmt.sprintf("%s[%d] scan_fwd close", name, step))
+				out = append(out, "F:" + strings.join(parts, "|"))
+			} else if op.kind == MergeMetaOpKind.scan_rev {
+				var lo []u8
+				var hi []u8
+				if op.k1 != "" {
+					lo = []u8(op.k1)
+				}
+				if op.k2 != "" {
+					hi = []u8(op.k2)
+				}
+				it, ierr := db.scan(lo, hi)
+				t.equal(ierr, nil, fmt.sprintf("%s[%d] scan_rev", name, step))
+				var parts []str
+				for ok := it.last(); ok; ok = it.prev() {
+					parts = append(parts, str(it.key()) + "=" + str(it.value()))
+				}
+				t.equal(it.err(), nil, fmt.sprintf("%s[%d] scan_rev err", name, step))
+				t.equal(it.close(), nil, fmt.sprintf("%s[%d] scan_rev close", name, step))
+				out = append(out, "R:" + strings.join(parts, "|"))
+			} else if op.kind == MergeMetaOpKind.scan_zigzag {
+				it, ierr := db.scan(nil, nil)
+				t.equal(ierr, nil, fmt.sprintf("%s[%d] zigzag", name, step))
+				var parts []str
+				if it.seek([]u8(op.k1)) {
+					parts = append(parts, str(it.key()) + "=" + str(it.value()))
+					if it.next() {
+						parts = append(parts, str(it.key()) + "=" + str(it.value()))
+					}
+					if it.valid() && it.prev() {
+						parts = append(parts, str(it.key()) + "=" + str(it.value()))
+					}
+				}
+				t.equal(it.err(), nil, fmt.sprintf("%s[%d] zigzag err", name, step))
+				t.equal(it.close(), nil, fmt.sprintf("%s[%d] zigzag close", name, step))
+				out = append(out, "Z:" + strings.join(parts, "|"))
+			} else if op.kind == MergeMetaOpKind.flush {
+				t.equal(db.flush(), nil, fmt.sprintf("%s[%d] flush", name, step))
+			} else if op.kind == MergeMetaOpKind.compact {
+				t.equal(db.compact_range(nil, nil), nil, fmt.sprintf("%s[%d] compact", name, step))
+			} else if op.kind == MergeMetaOpKind.compact_blobs {
+				t.equal(db.compact_blobs(), nil, fmt.sprintf("%s[%d] compact_blobs", name, step))
+			} else if op.kind == MergeMetaOpKind.snap_open {
+				s, serr := db.snapshot()
+				t.equal(serr, nil, fmt.sprintf("%s[%d] snap_open", name, step))
+				snaps = append(snaps, s)
+			} else if op.kind == MergeMetaOpKind.snap_get {
+				if op.snap_id < len(snaps) {
+					v, gerr := snaps[op.snap_id].get([]u8(op.k1))
+					if gerr != nil {
+						t.assert(errors.is(gerr, err_not_found()), fmt.sprintf("%s[%d] snap_get err", name, step))
+						out = append(out, "SG:" + op.k1 + "=NONE")
+					} else {
+						out = append(out, "SG:" + op.k1 + "=" + str(v))
+					}
+				}
+			} else if op.kind == MergeMetaOpKind.snap_close {
+				if op.snap_id < len(snaps) {
+					snaps[op.snap_id].close()
+					snaps = slices.delete(snaps, op.snap_id, op.snap_id + 1)
+				}
+			} else if op.kind == MergeMetaOpKind.tx_commit {
+				tx, terr := db.begin()
+				t.equal(terr, nil, fmt.sprintf("%s[%d] tx begin", name, step))
+				t.equal(tx.merge([]u8(op.k1), op.val), nil, fmt.sprintf("%s[%d] tx merge1", name, step))
+				tv, gerr := tx.get([]u8(op.k1))
+				t.equal(gerr, nil, fmt.sprintf("%s[%d] tx get1", name, step))
+				out = append(out, "TX:" + op.k1 + "=" + str(tv))
+				if op.k2 != op.k1 {
+					t.equal(tx.merge([]u8(op.k2), op.val), nil, fmt.sprintf("%s[%d] tx merge2", name, step))
+				}
+				t.equal(tx.commit(), nil, fmt.sprintf("%s[%d] tx commit", name, step))
+			} else if op.kind == MergeMetaOpKind.tx_rollback {
+				tx, terr := db.begin()
+				t.equal(terr, nil, fmt.sprintf("%s[%d] tx_rb begin", name, step))
+				t.equal(tx.merge([]u8(op.k1), op.val), nil, fmt.sprintf("%s[%d] tx_rb merge", name, step))
+				_, _ = tx.get([]u8(op.k1))
+				tx.rollback()
+			} else if op.kind == MergeMetaOpKind.reopen {
+				close_snaps()
+				t.equal(db.verify(), nil, fmt.sprintf("%s[%d] verify pre-reopen", name, step))
+				t.equal(db.close(), nil, fmt.sprintf("%s[%d] close pre-reopen", name, step))
+				db, err = open("/merge_meta_" + name, opts)
+				t.equal(err, nil, fmt.sprintf("%s[%d] reopen", name, step))
+				if bg_scope != nil {
+					db.start_background(*bg_scope)
+				}
+			}
+		}
+
+		close_snaps()
+		t.equal(db.verify(), nil, name + " final verify")
+		t.equal(db.close(), nil, name + " final close")
+		return nil
+	}
+
+	if use_bg {
+		err := task.scope((s task.Scope) error => run_body(&s))
+		t.equal(err, nil, name + " bg scope")
+	} else {
+		t.equal(run_body(nil), nil, name + " sync body")
+	}
+	return out
+}
+
+fn test_merge_metamorphic_differential_oracle(t *testing.T) void {
+	ops := gen_merge_meta_trace(0x4d455247455f3031, 450)
+	expected := run_merge_meta_oracle(ops)
+
+	configs := []MetaConfig{
+		MetaConfig{
+			name: "tiny_blocks_blobs_hybrid",
+			opts: Options{
+				memtable_size: 2048,
+				block_size: 128,
+				index_block_size: 128,
+				cache_size: 16 * 1024,
+				bloom_bits: 10,
+				filter_policy: FilterPolicy.hybrid,
+				blob_threshold: 64,
+				blob_gc_ratio: 0.25,
+				compression: Compression.zstd,
+				target_file_size: 1024,
+				base_level_bytes: 2048,
+			},
+		},
+		MetaConfig{
+			name: "ribbon_inline_only",
+			opts: Options{
+				memtable_size: 4096,
+				block_size: 256,
+				cache_size: 32 * 1024,
+				bloom_bits: 10,
+				filter_policy: FilterPolicy.ribbon,
+				disable_blobs: true,
+				compression: Compression.zstd,
+				target_file_size: 2048,
+				base_level_bytes: 4096,
+			},
+		},
+		MetaConfig{
+			name: "no_filters_no_comp",
+			opts: Options{
+				memtable_size: 8192,
+				block_size: 512,
+				cache_size: 64 * 1024,
+				filter_policy: FilterPolicy.none,
+				disable_blobs: true,
+				compression: Compression.none,
+				target_file_size: 4096,
+				base_level_bytes: 8192,
+			},
+		},
+		MetaConfig{
+			name: "background_workers_blobs",
+			opts: Options{
+				memtable_size: 2048,
+				block_size: 256,
+				index_block_size: 256,
+				cache_size: 32 * 1024,
+				bloom_bits: 10,
+				filter_policy: FilterPolicy.hybrid,
+				blob_threshold: 48,
+				blob_gc_ratio: 0.2,
+				compression: Compression.zstd,
+				target_file_size: 2048,
+				base_level_bytes: 4096,
+			},
+			use_bg: true,
+		},
+	}
+
+	for _, cfg := range configs {
+		got := run_merge_meta_db(t, cfg.name, cfg.opts, cfg.use_bg, ops)
+		t.equal(len(got), len(expected), fmt.sprintf("%s output length", cfg.name))
+		for i := 0; i < len(expected) && i < len(got); i++ {
+			if got[i] != expected[i] {
+				t.assert(false, fmt.sprintf("merge metamorphic mismatch in %s at #%d: got [%s], want [%s]", cfg.name, i, got[i], expected[i]))
+				break
+			}
+		}
+	}
+}

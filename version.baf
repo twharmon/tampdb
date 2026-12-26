@@ -451,6 +451,60 @@ fn (v *Version) get_opts(
 	return LookupStatus.not_found, nil, 0, nil
 }
 
+// Collects merge operands (and optional base value) across all SST levels in v.
+fn (v *Version) collect_merge(
+	tc *TableCache,
+	bc *BlobCache,
+	merger Merger,
+	user_key []u8,
+	read_seq u64,
+	vm ValueMerger,
+	max_rd_seq u64,
+) (ValueMerger, u64, bool, error) {
+	for s := len(v.l0_sublevels) - 1; s >= 0; s-- {
+		sub := v.l0_sublevels[s]
+		idx := find_file_for_key(sub, user_key)
+		if idx < 0 {
+			continue
+		}
+		te := try tc.get(sub[idx].file_num)
+		nvm, nrd, done, err := te.reader.collect_merge(merger, bc, user_key, read_seq, vm, max_rd_seq)
+		te.release()
+		if err != nil {
+			return nil, nrd, false, err
+		}
+		vm = nvm
+		max_rd_seq = nrd
+		if done {
+			return vm, max_rd_seq, true, nil
+		}
+	}
+
+	for lvl := 1; lvl < num_levels; lvl++ {
+		files := v.levels[lvl]
+		if len(files) == 0 {
+			continue
+		}
+		idx := find_file_for_key(files, user_key)
+		if idx < 0 {
+			continue
+		}
+		te := try tc.get(files[idx].file_num)
+		nvm, nrd, done, err := te.reader.collect_merge(merger, bc, user_key, read_seq, vm, max_rd_seq)
+		te.release()
+		if err != nil {
+			return nil, nrd, false, err
+		}
+		vm = nvm
+		max_rd_seq = nrd
+		if done {
+			return vm, max_rd_seq, true, nil
+		}
+	}
+
+	return vm, max_rd_seq, false, nil
+}
+
 // Binary searches a sorted non-overlapping level for the unique file containing user_key.
 fn find_file_for_key(files []*FileMeta, user_key []u8) i64 {
 	lo := 0

@@ -1,0 +1,89 @@
+// Pebble-style streaming merge operator interfaces and helpers.
+
+// Streaming value accumulator created by Merger.merge().
+//
+// Operands arrive either newest-to-oldest (via merge_older, used by point
+// lookups, forward scans, flushes, and compactions) or oldest-to-newest
+// (via merge_newer, used by reverse scans).
+//
+// Input slices passed to merge/merge_newer/merge_older may alias transient
+// block-cache or memtable memory; implementations must not retain them after
+// the method returns.
+pub type ValueMerger interface {
+	merge_newer(val []u8) error
+	merge_older(val []u8) error
+	// Finalizes the merged value.
+	//
+	// `includes_base` is true when the oldest merged entry is a full base value
+	// (put / put_blob) or when no older versions can exist (tombstone or
+	// bottommost level). It is false during partial compaction when lower levels
+	// may still hold an earlier base value or merge operands.
+	finish(includes_base bool) ([]u8, error)
+}
+
+// Application-defined merge operator configured via Options.merger.
+//
+// Merge operations always produce a live value, allowing has() to short-circuit
+// immediately on seeing a merge operand without reading older layers or blobs.
+pub type Merger interface {
+	// Starts a new ValueMerger initialized with `val` (the first operand or base
+	// value encountered for `key`).
+	merge(key []u8, val []u8) (ValueMerger, error)
+	// Stable identifier for this merge operator (e.g., "u64_add", "append").
+	name() str
+}
+
+type AssociativeMerger struct {
+	op_name str
+	combine fn([]u8, []u8, []u8) ([]u8, error)
+}
+
+type AssociativeValueMerger struct {
+	key     []u8
+	acc     []u8
+	combine fn([]u8, []u8, []u8) ([]u8, error)
+}
+
+// Builds a Merger from a stateless associative combine function:
+// `combine(key, older, newer) -> merged`.
+//
+// `older` is always chronologically older than `newer`. Because operands may be
+// folded either left-to-right or right-to-left, `combine` must be associative:
+// combine(k, a, combine(k, b, c)) == combine(k, combine(k, a, b), c).
+pub fn associative_merger(
+	name str,
+	combine fn(key []u8, older []u8, newer []u8) ([]u8, error),
+) Merger {
+	return &AssociativeMerger{
+		op_name: name,
+		combine: combine,
+	}
+}
+
+fn (m *AssociativeMerger) merge(key []u8, val []u8) (ValueMerger, error) {
+	return &AssociativeValueMerger{
+		key: clone_bytes(key),
+		acc: clone_bytes(val),
+		combine: m.combine,
+	}, nil
+}
+
+fn (m *AssociativeMerger) name() str {
+	return m.op_name
+}
+
+fn (v *AssociativeValueMerger) merge_newer(val []u8) error {
+	merged := try v.combine(v.key, v.acc, val)
+	v.acc = merged
+	return nil
+}
+
+fn (v *AssociativeValueMerger) merge_older(val []u8) error {
+	merged := try v.combine(v.key, val, v.acc)
+	v.acc = merged
+	return nil
+}
+
+fn (v *AssociativeValueMerger) finish(_ bool) ([]u8, error) {
+	return v.acc, nil
+}

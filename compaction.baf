@@ -451,6 +451,12 @@ fn execute_compaction(
 	has_last_key := false
 	seen_under_snap := false
 
+	has_pending_merge := false
+	var pending_merge_seq u64 = 0
+	var pending_merge_first []u8
+	var pending_merge_vm ValueMerger = nil
+	var pending_merge_rd_seq u64 = 0
+
 	cleanup_all := () void => {
 		cleanup_compaction_files(fs, dir, cur_file, cur_num, outputs)
 		if cur_blob_file != nil {
@@ -535,6 +541,46 @@ fn execute_compaction(
 		return nil
 	}
 
+	emit_entry := (rk []u8, val []u8) error => {
+		if cur_writer == nil {
+			try open_next()
+		}
+		return cur_writer.add(rk, val)
+	}
+
+	flush_pending_merge := (uk []u8, base_val []u8, has_base bool, cut_by_tombstone bool) error => {
+		has_pending_merge = false
+		seen_under_snap = true
+		is_full := has_base || cut_by_tombstone || !v.has_overlap_below(c.out_level, uk, uk, false)
+		if !is_full && pending_merge_vm == nil {
+			rk := InternalKey{user_key: uk, seq: pending_merge_seq, kind: KeyKind.merge}.encode()
+			return emit_entry(rk, pending_merge_first)
+		}
+		if opts.merger == nil {
+			return err_no_merger()
+		}
+		vm := pending_merge_vm
+		pending_merge_vm = nil
+		if vm == nil {
+			vm = try opts.merger.merge(uk, pending_merge_first)
+		}
+		if has_base {
+			try vm.merge_older(base_val)
+		}
+		res := try vm.finish(is_full)
+		if is_full {
+			if opts.blob_threshold > 0 && len(res) >= opts.blob_threshold {
+				new_bh := try write_gc_blob(res)
+				rk := InternalKey{user_key: uk, seq: pending_merge_seq, kind: KeyKind.put_blob}.encode()
+				return emit_entry(rk, new_bh.encode())
+			}
+			rk := InternalKey{user_key: uk, seq: pending_merge_seq, kind: KeyKind.put}.encode()
+			return emit_entry(rk, res)
+		}
+		rk := InternalKey{user_key: uk, seq: pending_merge_seq, kind: KeyKind.merge}.encode()
+		return emit_entry(rk, res)
+	}
+
 	for ok := merge.first(); ok; ok = merge.next() {
 		raw_key := merge.key()
 		ik, dec := decode_internal_key(raw_key)
@@ -545,6 +591,12 @@ fn execute_compaction(
 
 		same_key := has_last_key && bytes.equal(ik.user_key, last_user_key)
 		if !same_key {
+			if has_pending_merge {
+				if err := flush_pending_merge(last_user_key, nil, false, pending_merge_rd_seq > 0); err != nil {
+					cleanup_all()
+					return CompactionResult{}, err
+				}
+			}
 			last_user_key = append(last_user_key[:0], ...ik.user_key)
 			has_last_key = true
 			seen_under_snap = false
@@ -566,15 +618,86 @@ fn execute_compaction(
 			if seen_under_snap {
 				// Shadowed by a newer version already <= oldest_snap_seq.
 				drop = true
+			} else if has_pending_merge {
+				if pending_merge_rd_seq > ik.seq {
+					// Covered by a newer range tombstone; finalize pending merge without base.
+					if err := flush_pending_merge(last_user_key, nil, false, true); err != nil {
+						cleanup_all()
+						return CompactionResult{}, err
+					}
+					drop = true
+				} else if ik.kind == KeyKind.merge {
+					if opts.merger == nil {
+						cleanup_all()
+						return CompactionResult{}, err_no_merger()
+					}
+					if pending_merge_vm == nil {
+						nvm, merr := opts.merger.merge(last_user_key, pending_merge_first)
+						if merr != nil {
+							cleanup_all()
+							return CompactionResult{}, merr
+						}
+						pending_merge_vm = nvm
+					}
+					if merr := pending_merge_vm.merge_older(merge.value()); merr != nil {
+						cleanup_all()
+						return CompactionResult{}, merr
+					}
+					continue
+				} else if ik.kind == KeyKind.put {
+					if err := flush_pending_merge(last_user_key, merge.value(), true, false); err != nil {
+						cleanup_all()
+						return CompactionResult{}, err
+					}
+					continue
+				} else if ik.kind == KeyKind.put_blob {
+					bh, bok := decode_blob_handle(merge.value())
+					if !bok {
+						cleanup_all()
+						return CompactionResult{}, err_corrupt()
+					}
+					bval, berr := bc.read_blob(bh)
+					if berr != nil {
+						cleanup_all()
+						return CompactionResult{}, berr
+					}
+					discard_map[bh.file_num] = discard_map[bh.file_num] + i64(bh.value_size)
+					if err := flush_pending_merge(last_user_key, bval, true, false); err != nil {
+						cleanup_all()
+						return CompactionResult{}, err
+					}
+					continue
+				} else {
+					// Point tombstone terminates the merge chain and is subsumed by the emitted put.
+					if err := flush_pending_merge(last_user_key, nil, false, true); err != nil {
+						cleanup_all()
+						return CompactionResult{}, err
+					}
+					continue
+				}
 			} else {
-				seen_under_snap = true
-				// Check if covered by a newer range tombstone also <= oldest_snap_seq.
+				// First entry <= oldest_snap_seq for this user key.
 				rd_seq := fragmented_max_seq(all_rangedels, ik.user_key, oldest_snap_seq)
 				if rd_seq > ik.seq {
+					seen_under_snap = true
 					drop = true
-				} else if ik.kind == KeyKind.delete && !v.has_overlap_below(c.out_level, ik.user_key, ik.user_key, false) {
-					// Point tombstone at bottommost overlapping level can be discarded.
-					drop = true
+				} else if ik.kind == KeyKind.merge {
+					if opts.merger == nil {
+						cleanup_all()
+						return CompactionResult{}, err_no_merger()
+					}
+					has_pending_merge = true
+					pending_merge_seq = ik.seq
+					pending_merge_first = append(pending_merge_first[:0], ...merge.value())
+					pending_merge_vm = nil
+					pending_merge_rd_seq = rd_seq
+					continue
+				} else {
+					seen_under_snap = true
+					if ik.kind == KeyKind.delete && !v.has_overlap_below(c.out_level, ik.user_key, ik.user_key, false) {
+						// Point tombstone at bottommost overlapping level can be discarded.
+						drop = true
+					}
 				}
 			}
 		}
@@ -586,13 +709,6 @@ fn execute_compaction(
 				}
 			}
 			continue
-		}
-
-		if cur_writer == nil {
-			if err := open_next(); err != nil {
-				cleanup_all()
-				return CompactionResult{}, err
-			}
 		}
 
 		out_val := merge.value()
@@ -619,7 +735,7 @@ fn execute_compaction(
 			}
 		}
 
-		if err := cur_writer.add(raw_key, out_val); err != nil {
+		if err := emit_entry(raw_key, out_val); err != nil {
 			cleanup_all()
 			return CompactionResult{}, err
 		}
@@ -628,6 +744,12 @@ fn execute_compaction(
 	if err := merge.err(); err != nil {
 		cleanup_all()
 		return CompactionResult{}, err
+	}
+	if has_pending_merge {
+		if err := flush_pending_merge(last_user_key, nil, false, pending_merge_rd_seq > 0); err != nil {
+			cleanup_all()
+			return CompactionResult{}, err
+		}
 	}
 
 	if err := finish_blob(); err != nil {

@@ -5,10 +5,11 @@ import (
 
 const batch_header_size i64 = 12 // base_seq (u64) + count (u32)
 
-// An atomic batch of writes (sets, deletes, and range deletes) applied together.
+// An atomic batch of writes (sets, merges, deletes, and range deletes) applied together.
 pub type WriteBatch struct {
-	data  []u8
-	count u32
+	data      []u8
+	count     u32
+	has_merge bool
 }
 
 // Creates a new empty WriteBatch.
@@ -28,6 +29,7 @@ pub fn (b *WriteBatch) reset() void {
 		}
 	}
 	b.count = 0
+	b.has_merge = false
 }
 
 // Returns the number of mutations queued in the batch.
@@ -55,6 +57,18 @@ pub fn (b *WriteBatch) set(key []u8, val []u8) void {
 	b.data = binary.append_uvarint(b.data, u64(len(val)))
 	b.data = append(b.data, ...val)
 	b.count++
+}
+
+// Queues a blind merge operand for key in the batch.
+pub fn (b *WriteBatch) merge(key []u8, operand []u8) void {
+	b.ensure_header()
+	b.data = append(b.data, u8(KeyKind.merge))
+	b.data = binary.append_uvarint(b.data, u64(len(key)))
+	b.data = append(b.data, ...key)
+	b.data = binary.append_uvarint(b.data, u64(len(operand)))
+	b.data = append(b.data, ...operand)
+	b.count++
+	b.has_merge = true
 }
 
 // Queues a point deletion of key in the batch.
@@ -97,6 +111,9 @@ fn (b *WriteBatch) append_batch(other *WriteBatch) void {
 	b.ensure_header()
 	b.data = append(b.data, ...other.data[batch_header_size:])
 	b.count += other.count
+	if other.has_merge {
+		b.has_merge = true
+	}
 }
 
 fn batch_header(raw []u8) (u64, u32, error) {
@@ -133,7 +150,7 @@ fn decode_batch(raw []u8, on_op fn(u64, KeyKind, []u8, []u8) error) (u64, u32, e
 		pos += i64(klen)
 
 		var val []u8
-		if kind == KeyKind.put || kind == KeyKind.range_delete || kind == KeyKind.put_blob {
+		if kind == KeyKind.put || kind == KeyKind.range_delete || kind == KeyKind.put_blob || kind == KeyKind.merge {
 			vlen, vn := binary.uvarint(raw[pos:])
 			if vn <= 0 || pos + vn + i64(vlen) > len(raw) {
 				return 0, 0, err_corrupt()
@@ -179,7 +196,7 @@ fn apply_batch_to_mem(raw []u8, mem *MemTable) (u64, u32, error) {
 		pos += i64(klen)
 
 		var val []u8
-		if kind == KeyKind.put || kind == KeyKind.range_delete || kind == KeyKind.put_blob {
+		if kind == KeyKind.put || kind == KeyKind.range_delete || kind == KeyKind.put_blob || kind == KeyKind.merge {
 			vlen, vn := binary.uvarint(raw[pos:])
 			if vn <= 0 || pos + vn + i64(vlen) > len(raw) {
 				return 0, 0, err_corrupt()

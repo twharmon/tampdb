@@ -59,6 +59,8 @@ pub type Options struct {
 	pub strict_recovery  bool
 	// Custom filesystem implementation (nil uses the OS filesystem).
 	pub fs               FS
+	// Optional Pebble-style merge operator for db.merge() / batch.merge() / tx.merge().
+	pub merger           Merger
 }
 
 // Returns recommended production defaults (with zstd compression enabled for L2+).
@@ -409,12 +411,22 @@ fn (db *DB) compaction_worker() void {
 				db.mu.unlock()
 				return
 			}
+			if db.compacting {
+				db.mu.unlock()
+				_ = task.sleep(time.Duration{ns: time.millisecond})
+				continue
+			}
 			c := pick_compaction(db.vset.current, db.opts.base_level_bytes, blob_gc_ratio_for(db.opts))
-			db.mu.unlock()
 			if c == nil {
+				db.mu.unlock()
 				break
 			}
-			if cerr := db.run_compaction_step(c); cerr != nil {
+			db.compacting = true
+			ver := db.vset.current
+			ver.ref()
+			oldest_snap := db.oldest_snapshot_seq_locked()
+			db.mu.unlock()
+			if cerr := db.run_compaction_step(c, ver, oldest_snap); cerr != nil {
 				db.record_bg_err(cerr)
 				return
 			}
@@ -593,7 +605,7 @@ fn (db *DB) recover_wals() error {
 
 fn (db *DB) flush_memtable_direct(mem *MemTable, last_seq u64, log_num u64) error {
 	fnum := db.vset.alloc_file_num()
-	meta, blob_meta, err := db.write_memtable_to_sst(mem, fnum, () u64 => db.vset.alloc_file_num())
+	meta, blob_meta, err := db.write_memtable_to_sst(mem, fnum, max_seq_num, () u64 => db.vset.alloc_file_num())
 	if err != nil {
 		return err
 	}
@@ -662,6 +674,14 @@ pub fn (db *DB) set(key []u8, val []u8) error {
 	return db.apply_single(KeyKind.put, key, val, db.opts.sync_writes)
 }
 
+// Appends a blind merge operand for key using Options.merger and the DB's default sync_writes setting.
+pub fn (db *DB) merge(key []u8, operand []u8) error {
+	if db.opts.merger == nil {
+		return err_no_merger()
+	}
+	return db.apply_single(KeyKind.merge, key, operand, db.opts.sync_writes)
+}
+
 // Deletes key using the DB's default sync_writes setting.
 pub fn (db *DB) delete(key []u8) error {
 	return db.apply_single(KeyKind.delete, key, nil, db.opts.sync_writes)
@@ -709,6 +729,8 @@ fn (db *DB) commit_single_direct(kind KeyKind, key []u8, val []u8, sync bool) er
 	db.scratch_batch.reset()
 	if kind == KeyKind.put {
 		db.scratch_batch.set(key, val)
+	} else if kind == KeyKind.merge {
+		db.scratch_batch.merge(key, val)
 	} else if kind == KeyKind.delete {
 		db.scratch_batch.delete(key)
 	} else if kind == KeyKind.range_delete {
@@ -755,6 +777,9 @@ fn (db *DB) commit_single_direct(kind KeyKind, key []u8, val []u8, sync bool) er
 pub fn (db *DB) apply(batch *WriteBatch, sync bool) error {
 	if batch == nil || batch.len() == 0 {
 		return nil
+	}
+	if batch.has_merge && db.opts.merger == nil {
+		return err_no_merger()
 	}
 	return db.apply_internal(batch, nil, sync)
 }
@@ -820,6 +845,8 @@ fn append_req_to_batch(dst *WriteBatch, r *WriteReq) void {
 	if r.has_single_op {
 		if r.op_kind == KeyKind.put {
 			dst.set(r.op_key, r.op_val)
+		} else if r.op_kind == KeyKind.merge {
+			dst.merge(r.op_key, r.op_val)
 		} else if r.op_kind == KeyKind.delete {
 			dst.delete(r.op_key)
 		} else if r.op_kind == KeyKind.range_delete {
@@ -1075,16 +1102,21 @@ fn (db *DB) rotate_memtable() error {
 fn (db *DB) run_inline_compactions(max_steps i64) error {
 	for step := 0; step < max_steps; step++ {
 		db.mu.lock()
-		if db.closed || db.bg_running {
+		if db.closed || db.bg_running || db.compacting {
 			db.mu.unlock()
 			return nil
 		}
 		c := pick_compaction(db.vset.current, db.opts.base_level_bytes, blob_gc_ratio_for(db.opts))
-		db.mu.unlock()
 		if c == nil {
+			db.mu.unlock()
 			return nil
 		}
-		try db.run_compaction_step(c)
+		db.compacting = true
+		ver := db.vset.current
+		ver.ref()
+		oldest_snap := db.oldest_snapshot_seq_locked()
+		db.mu.unlock()
+		try db.run_compaction_step(c, ver, oldest_snap)
 	}
 	return nil
 }
@@ -1166,9 +1198,10 @@ fn (db *DB) flush_one_imm() error {
 	imm := db.imms[0]
 	imm.ref()
 	fnum := db.vset.alloc_file_num()
+	oldest_snap := db.oldest_snapshot_seq_locked()
 	db.mu.unlock()
 
-	meta, blob_meta, err := db.write_memtable_to_sst(imm, fnum, () u64 => {
+	meta, blob_meta, err := db.write_memtable_to_sst(imm, fnum, oldest_snap, () u64 => {
 		db.mu.lock()
 		defer db.mu.unlock()
 		return db.vset.alloc_file_num()
@@ -1244,7 +1277,7 @@ fn (db *DB) flush_one_imm() error {
 	return err
 }
 
-fn (db *DB) write_memtable_to_sst(mem *MemTable, fnum u64, alloc_num fn() u64) (*FileMeta, *BlobFileMeta, error) {
+fn (db *DB) write_memtable_to_sst(mem *MemTable, fnum u64, oldest_snap u64, alloc_num fn() u64) (*FileMeta, *BlobFileMeta, error) {
 	if mem.count() == 0 {
 		return nil, nil, nil
 	}
@@ -1274,39 +1307,180 @@ fn (db *DB) write_memtable_to_sst(mem *MemTable, fnum u64, alloc_num fn() u64) (
 		}
 	}
 
-	it := mem.new_iter()
-	for ok := it.first(); ok; ok = it.next() {
-		raw_key := it.key()
-		val := it.value()
+	write_put_or_blob := (uk []u8, seq u64, val []u8) error => {
 		if thresh > 0 && len(val) >= thresh {
-			ik, dec := decode_internal_key(raw_key)
-			if dec && ik.kind == KeyKind.put {
-				if bw == nil {
-					bnum = alloc_num()
-					bpath = blob_filename(db.dir, bnum)
-					f2, berr := db.fs.create(bpath)
-					if berr != nil {
+			if bw == nil {
+				bnum = alloc_num()
+				bpath = blob_filename(db.dir, bnum)
+				f2 := try db.fs.create(bpath)
+				bf = f2
+				bw = new_blob_writer(bf, bnum, db.opts.compression)
+			}
+			bh := try bw.add(val)
+			rk := InternalKey{user_key: uk, seq: seq, kind: KeyKind.put_blob}.encode()
+			return tw.add(rk, bh.encode())
+		}
+		rk := InternalKey{user_key: uk, seq: seq, kind: KeyKind.put}.encode()
+		return tw.add(rk, val)
+	}
+
+	mem_rds := mem.fragmented_rangedels()
+	it := mem.new_iter()
+	if db.opts.merger == nil {
+		for ok := it.first(); ok; ok = it.next() {
+			raw_key := it.key()
+			val := it.value()
+			if thresh > 0 && len(val) >= thresh {
+				ik, dec := decode_internal_key(raw_key)
+				if dec && ik.kind == KeyKind.put {
+					if err := write_put_or_blob(ik.user_key, ik.seq, val); err != nil {
 						cleanup()
-						return nil, nil, berr
+						return nil, nil, err
 					}
-					bf = f2
-					bw = new_blob_writer(bf, bnum, db.opts.compression)
+					continue
 				}
-				bh, aerr := bw.add(val)
-				if aerr != nil {
-					cleanup()
-					return nil, nil, aerr
-				}
-				raw_key = InternalKey{user_key: ik.user_key, seq: ik.seq, kind: KeyKind.put_blob}.encode()
-				val = bh.encode()
+			}
+			if err := tw.add(raw_key, val); err != nil {
+				cleanup()
+				return nil, nil, err
 			}
 		}
-		if err := tw.add(raw_key, val); err != nil {
-			cleanup()
-			return nil, nil, err
+	} else {
+		var last_user_key []u8
+		has_last_key := false
+		seen_under_snap := false
+
+		has_pending_merge := false
+		var pending_merge_seq u64 = 0
+		var pending_merge_first []u8
+		var pending_merge_vm ValueMerger = nil
+		var pending_merge_rd_seq u64 = 0
+
+		flush_pending := (uk []u8, base_val []u8, has_base bool, cut_by_tombstone bool) error => {
+			has_pending_merge = false
+			seen_under_snap = true
+			is_full := has_base || cut_by_tombstone
+			if !is_full && pending_merge_vm == nil {
+				rk := InternalKey{user_key: uk, seq: pending_merge_seq, kind: KeyKind.merge}.encode()
+				return tw.add(rk, pending_merge_first)
+			}
+			vm := pending_merge_vm
+			pending_merge_vm = nil
+			if vm == nil {
+				vm = try db.opts.merger.merge(uk, pending_merge_first)
+			}
+			if has_base {
+				try vm.merge_older(base_val)
+			}
+			res := try vm.finish(is_full)
+			if is_full {
+				return write_put_or_blob(uk, pending_merge_seq, res)
+			}
+			rk := InternalKey{user_key: uk, seq: pending_merge_seq, kind: KeyKind.merge}.encode()
+			return tw.add(rk, res)
+		}
+
+		for ok := it.first(); ok; ok = it.next() {
+			raw_key := it.key()
+			val := it.value()
+			ik, dec := decode_internal_key(raw_key)
+			if !dec {
+				cleanup()
+				return nil, nil, err_corrupt()
+			}
+
+			same_key := has_last_key && bytes.equal(ik.user_key, last_user_key)
+			if !same_key {
+				if has_pending_merge {
+					if err := flush_pending(last_user_key, nil, false, pending_merge_rd_seq > 0); err != nil {
+						cleanup()
+						return nil, nil, err
+					}
+				}
+				last_user_key = append(last_user_key[:0], ...ik.user_key)
+				has_last_key = true
+				seen_under_snap = false
+			}
+
+			if ik.seq <= oldest_snap {
+				if seen_under_snap {
+					continue
+				}
+				if has_pending_merge {
+					if pending_merge_rd_seq > ik.seq {
+						if err := flush_pending(last_user_key, nil, false, true); err != nil {
+							cleanup()
+							return nil, nil, err
+						}
+						continue
+					}
+					if ik.kind == KeyKind.merge {
+						if pending_merge_vm == nil {
+							nvm, merr := db.opts.merger.merge(last_user_key, pending_merge_first)
+							if merr != nil {
+								cleanup()
+								return nil, nil, merr
+							}
+							pending_merge_vm = nvm
+						}
+						if merr := pending_merge_vm.merge_older(val); merr != nil {
+							cleanup()
+							return nil, nil, merr
+						}
+						continue
+					}
+					if ik.kind == KeyKind.put {
+						if err := flush_pending(last_user_key, val, true, false); err != nil {
+							cleanup()
+							return nil, nil, err
+						}
+						continue
+					}
+					// Point delete stops merge chain; emitted full put shadows it.
+					if err := flush_pending(last_user_key, nil, false, true); err != nil {
+						cleanup()
+						return nil, nil, err
+					}
+					continue
+				}
+
+				rd_seq := fragmented_max_seq(mem_rds, ik.user_key, oldest_snap)
+				if rd_seq > ik.seq {
+					seen_under_snap = true
+					continue
+				}
+				if ik.kind == KeyKind.merge {
+					has_pending_merge = true
+					pending_merge_seq = ik.seq
+					pending_merge_first = append(pending_merge_first[:0], ...val)
+					pending_merge_vm = nil
+					pending_merge_rd_seq = rd_seq
+					continue
+				}
+				seen_under_snap = true
+			}
+
+			if ik.kind == KeyKind.put && thresh > 0 && len(val) >= thresh {
+				if err := write_put_or_blob(ik.user_key, ik.seq, val); err != nil {
+					cleanup()
+					return nil, nil, err
+				}
+				continue
+			}
+			if err := tw.add(raw_key, val); err != nil {
+				cleanup()
+				return nil, nil, err
+			}
+		}
+
+		if has_pending_merge {
+			if err := flush_pending(last_user_key, nil, false, pending_merge_rd_seq > 0); err != nil {
+				cleanup()
+				return nil, nil, err
+			}
 		}
 	}
-	for _, rt := range mem.fragmented_rangedels() {
+	for _, rt := range mem_rds {
 		tw.add_rangedel(rt)
 	}
 
@@ -1383,18 +1557,9 @@ fn (db *DB) oldest_snapshot_seq_locked() u64 {
 	return oldest
 }
 
-fn (db *DB) run_compaction_step(c *Compaction) error {
-	db.mu.lock()
-	if db.compacting || db.closed {
-		db.mu.unlock()
-		return nil
-	}
-	db.compacting = true
-	ver := db.vset.current
-	ver.ref()
-	oldest_snap := db.oldest_snapshot_seq_locked()
-	db.mu.unlock()
-
+// Executes a compaction previously claimed atomically under db.mu
+// (with db.compacting = true and ver already ref'd).
+fn (db *DB) run_compaction_step(c *Compaction, ver *Version, oldest_snap u64) error {
 	var res CompactionResult
 	var run_err error
 
@@ -1466,21 +1631,29 @@ pub fn (db *DB) compact_range(start []u8, end []u8) error {
 				db.mu.unlock()
 				return err_closed()
 			}
-			c := pick_manual_compaction(db.vset.current, lvl, start, end)
-			if c != nil {
-				gc_blobs := db.vset.current.fragmented_blobs(db.opts.blob_gc_ratio)
-				if len(gc_blobs) > 0 {
-					c.gc_blobs = gc_blobs
-					if c.is_trivial && file_refs_any_blob(c.inputs_src[0], gc_blobs) {
-						c.is_trivial = false
-					}
-				}
+			if db.compacting {
+				db.mu.unlock()
+				_ = task.sleep(time.Duration{ns: time.millisecond})
+				continue
 			}
-			db.mu.unlock()
+			c := pick_manual_compaction(db.vset.current, lvl, start, end)
 			if c == nil {
+				db.mu.unlock()
 				break
 			}
-			try db.run_compaction_step(c)
+			gc_blobs := db.vset.current.fragmented_blobs(db.opts.blob_gc_ratio)
+			if len(gc_blobs) > 0 {
+				c.gc_blobs = gc_blobs
+				if c.is_trivial && file_refs_any_blob(c.inputs_src[0], gc_blobs) {
+					c.is_trivial = false
+				}
+			}
+			db.compacting = true
+			ver := db.vset.current
+			ver.ref()
+			oldest_snap := db.oldest_snapshot_seq_locked()
+			db.mu.unlock()
+			try db.run_compaction_step(c, ver, oldest_snap)
 			if lvl == 0 {
 				break
 			}
@@ -1488,17 +1661,36 @@ pub fn (db *DB) compact_range(start []u8, end []u8) error {
 	}
 	// Run any remaining blob GC compactions (e.g. bottommost level fragmented blobs).
 	for range 64 {
-		db.mu.lock()
-		if db.closed {
+		var c *Compaction
+		var ver *Version
+		var oldest_snap u64
+		for {
+			db.mu.lock()
+			if db.closed {
+				db.mu.unlock()
+				return err_closed()
+			}
+			if db.compacting {
+				db.mu.unlock()
+				_ = task.sleep(time.Duration{ns: time.millisecond})
+				continue
+			}
+			c = pick_blob_gc_compaction(db.vset.current, db.opts.blob_gc_ratio)
+			if c == nil {
+				db.mu.unlock()
+				break
+			}
+			db.compacting = true
+			ver = db.vset.current
+			ver.ref()
+			oldest_snap = db.oldest_snapshot_seq_locked()
 			db.mu.unlock()
-			return err_closed()
+			break
 		}
-		c := pick_blob_gc_compaction(db.vset.current, db.opts.blob_gc_ratio)
-		db.mu.unlock()
 		if c == nil {
 			break
 		}
-		try db.run_compaction_step(c)
+		try db.run_compaction_step(c, ver, oldest_snap)
 	}
 	return nil
 }
@@ -1512,17 +1704,36 @@ pub fn (db *DB) compact_blobs() error {
 		ratio = 0.5
 	}
 	for range 64 {
-		db.mu.lock()
-		if db.closed {
+		var c *Compaction
+		var ver *Version
+		var oldest_snap u64
+		for {
+			db.mu.lock()
+			if db.closed {
+				db.mu.unlock()
+				return err_closed()
+			}
+			if db.compacting {
+				db.mu.unlock()
+				_ = task.sleep(time.Duration{ns: time.millisecond})
+				continue
+			}
+			c = pick_blob_gc_compaction(db.vset.current, ratio)
+			if c == nil {
+				db.mu.unlock()
+				break
+			}
+			db.compacting = true
+			ver = db.vset.current
+			ver.ref()
+			oldest_snap = db.oldest_snapshot_seq_locked()
 			db.mu.unlock()
-			return err_closed()
+			break
 		}
-		c := pick_blob_gc_compaction(db.vset.current, ratio)
-		db.mu.unlock()
 		if c == nil {
 			break
 		}
-		try db.run_compaction_step(c)
+		try db.run_compaction_step(c, ver, oldest_snap)
 	}
 	return nil
 }
@@ -1606,19 +1817,25 @@ fn (db *DB) get_at_opts(key []u8, read_seq u64, copy_val bool, dst []u8) (bool, 
 	defer db.release_get_state(ver, active, imms)
 
 	st, val, _ := active.get_opts(key, read_seq, copy_val, dst)
-	if st == LookupStatus.found {
-		return true, val, nil
-	}
-	if st == LookupStatus.deleted {
-		return false, nil, nil
-	}
-	for _, m := range imms {
-		mst, mval, _ := m.get_opts(key, read_seq, copy_val, dst)
-		if mst == LookupStatus.found {
-			return true, mval, nil
+	if st != LookupStatus.not_found {
+		if st == LookupStatus.found {
+			return true, val, nil
 		}
-		if mst == LookupStatus.deleted {
+		if st == LookupStatus.deleted {
 			return false, nil, nil
+		}
+		return db.finish_merge_get(key, read_seq, copy_val, dst, ver, active, imms)
+	}
+	for idx, m := range imms {
+		mst, mval, _ := m.get_opts(key, read_seq, copy_val, dst)
+		if mst != LookupStatus.not_found {
+			if mst == LookupStatus.found {
+				return true, mval, nil
+			}
+			if mst == LookupStatus.deleted {
+				return false, nil, nil
+			}
+			return db.finish_merge_get(key, read_seq, copy_val, dst, ver, nil, imms[idx:])
 		}
 	}
 
@@ -1630,6 +1847,39 @@ fn (db *DB) get_at_opts(key []u8, read_seq u64, copy_val bool, dst []u8) (bool, 
 	if vst == LookupStatus.found {
 		return true, vval, nil
 	}
+	if vst == LookupStatus.not_found || vst == LookupStatus.deleted {
+		return false, nil, nil
+	}
+	return db.finish_ver_non_inline(vst, vval, key, read_seq, copy_val, dst, ver)
+}
+
+fn (db *DB) finish_merge_get(
+	key []u8,
+	read_seq u64,
+	copy_val bool,
+	dst []u8,
+	ver *Version,
+	active *MemTable,
+	imms []*MemTable,
+) (bool, []u8, error) {
+	if db.opts.merger == nil {
+		return false, nil, err_no_merger()
+	}
+	if !copy_val {
+		return true, nil, nil
+	}
+	return db.get_merge_slow(key, read_seq, dst, ver, active, imms, nil, 0)
+}
+
+fn (db *DB) finish_ver_non_inline(
+	vst LookupStatus,
+	vval []u8,
+	key []u8,
+	read_seq u64,
+	copy_val bool,
+	dst []u8,
+	ver *Version,
+) (bool, []u8, error) {
 	if vst == LookupStatus.found_blob {
 		if !copy_val {
 			// Key exists without touching the blob file!
@@ -1645,7 +1895,101 @@ fn (db *DB) get_at_opts(key []u8, read_seq u64, copy_val bool, dst []u8) (bool, 
 		}
 		return true, bval, nil
 	}
+	if vst == LookupStatus.found_merge {
+		return db.finish_merge_get(key, read_seq, copy_val, dst, ver, nil, nil)
+	}
 	return false, nil, nil
+}
+
+fn (db *DB) get_merge_slow(
+	key []u8,
+	read_seq u64,
+	dst []u8,
+	ver *Version,
+	active *MemTable,
+	imms []*MemTable,
+	vm ValueMerger,
+	max_rd_seq u64,
+) (bool, []u8, error) {
+	merger := db.opts.merger
+	if merger == nil {
+		return false, nil, err_no_merger()
+	}
+	done := max_rd_seq > read_seq
+	if !done && active != nil {
+		nvm, nrd, d, err := active.collect_merge(merger, key, read_seq, vm, max_rd_seq)
+		if err != nil {
+			return false, nil, err
+		}
+		vm = nvm
+		max_rd_seq = nrd
+		done = d
+	}
+	for i := 0; !done && i < len(imms); i++ {
+		nvm, nrd, d, err := imms[i].collect_merge(merger, key, read_seq, vm, max_rd_seq)
+		if err != nil {
+			return false, nil, err
+		}
+		vm = nvm
+		max_rd_seq = nrd
+		done = d
+	}
+	if !done && ver != nil {
+		nvm, nrd, _, err := ver.collect_merge(db.tc, db.bc, merger, key, read_seq, vm, max_rd_seq)
+		if err != nil {
+			return false, nil, err
+		}
+		vm = nvm
+		max_rd_seq = nrd
+	}
+	if vm == nil {
+		return false, nil, nil
+	}
+	res := try vm.finish(true)
+	if dst != nil {
+		return true, append(dst[:0], ...res), nil
+	}
+	return true, res, nil
+}
+
+// Continues resolving an uncommitted Tx merge chain against the DB snapshot at read_seq.
+fn (db *DB) get_merge_from_db(
+	key []u8,
+	read_seq u64,
+	dst []u8,
+	vm ValueMerger,
+	max_rd_seq u64,
+) ([]u8, error) {
+	db.mu.lock()
+	if db.closed {
+		db.mu.unlock()
+		return nil, err_closed()
+	}
+	ver := db.vset.current
+	ver.ref()
+	active := db.mem
+	active.ref()
+	var imms []*MemTable
+	if len(db.imms) > 0 {
+		imms = make([]*MemTable, len(db.imms))
+		for i := 0; i < len(db.imms); i++ {
+			m := db.imms[len(db.imms) - 1 - i]
+			m.ref()
+			imms[i] = m
+		}
+	}
+	db.mu.unlock()
+
+	defer db.release_get_state(ver, active, imms)
+
+	found, val, err := db.get_merge_slow(key, read_seq, dst, ver, active, imms, vm, max_rd_seq)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, err_not_found()
+	}
+	return val, nil
 }
 
 fn (db *DB) get_at(key []u8, read_seq u64) ([]u8, error) {

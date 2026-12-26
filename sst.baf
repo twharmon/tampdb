@@ -455,6 +455,80 @@ fn (tr *TableReader) get(user_key []u8, read_seq u64) (LookupStatus, []u8, u64, 
 	return tr.get_opts(user_key, read_seq, true, nil)
 }
 
+// Collects merge operands (and optional base put / put_blob) for user_key at
+// seq <= read_seq from this SST into vm (handling multi-block version chains).
+fn (tr *TableReader) collect_merge(
+	merger Merger,
+	bc *BlobCache,
+	user_key []u8,
+	read_seq u64,
+	vm ValueMerger,
+	max_rd_seq u64,
+) (ValueMerger, u64, bool, error) {
+	rd_seq := fragmented_max_seq(tr.rangedels, user_key, read_seq)
+	if rd_seq > max_rd_seq {
+		max_rd_seq = rd_seq
+	}
+	if !bloom_may_contain(tr.filter, user_key) {
+		return vm, max_rd_seq, false, nil
+	}
+
+	ti := try tr.new_iter()
+	defer ti.close()
+	target := InternalKey{user_key: user_key, seq: read_seq, kind: KeyKind.max_kind}.encode()
+	for ok := ti.seek(target); ok; ok = ti.next() {
+		ik, dec := decode_internal_key(ti.key())
+		if !dec {
+			return nil, max_rd_seq, false, err_corrupt()
+		}
+		if !bytes.equal(ik.user_key, user_key) {
+			break
+		}
+		if ik.seq > read_seq {
+			continue
+		}
+		if max_rd_seq > ik.seq {
+			return vm, max_rd_seq, true, nil
+		}
+		if ik.kind == KeyKind.delete {
+			return vm, max_rd_seq, true, nil
+		}
+		if ik.kind == KeyKind.put {
+			if vm == nil {
+				nvm := try merger.merge(user_key, ti.value())
+				return nvm, max_rd_seq, true, nil
+			}
+			try vm.merge_older(ti.value())
+			return vm, max_rd_seq, true, nil
+		}
+		if ik.kind == KeyKind.put_blob {
+			bh, bok := decode_blob_handle(ti.value())
+			if !bok {
+				return nil, max_rd_seq, false, err_corrupt()
+			}
+			bval := try bc.read_blob(bh)
+			if vm == nil {
+				nvm := try merger.merge(user_key, bval)
+				return nvm, max_rd_seq, true, nil
+			}
+			try vm.merge_older(bval)
+			return vm, max_rd_seq, true, nil
+		}
+		if ik.kind == KeyKind.merge {
+			if vm == nil {
+				nvm := try merger.merge(user_key, ti.value())
+				vm = nvm
+			} else {
+				try vm.merge_older(ti.value())
+			}
+		}
+	}
+	if err := ti.err(); err != nil {
+		return nil, max_rd_seq, false, err
+	}
+	return vm, max_rd_seq, false, nil
+}
+
 fn (tr *TableReader) close() error {
 	if tr.file != nil {
 		f := tr.file

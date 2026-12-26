@@ -142,6 +142,20 @@ pub fn (tx *Tx) get(key []u8) ([]u8, error) {
 		if st == LookupStatus.deleted {
 			return nil, err_not_found()
 		}
+		if st == LookupStatus.found_merge {
+			merger := tx.db.opts.merger
+			if merger == nil {
+				return nil, err_no_merger()
+			}
+			vm, max_rd, done, merr := tx.local_mem.collect_merge(merger, key, tx.local_seq, nil, 0)
+			if merr != nil {
+				return nil, merr
+			}
+			if done {
+				return vm.finish(true)
+			}
+			return tx.db.get_merge_from_db(key, tx.read_seq, nil, vm, max_rd)
+		}
 	}
 	return tx.db.get_at(key, tx.read_seq)
 }
@@ -159,6 +173,24 @@ pub fn (tx *Tx) get_into(key []u8, dst []u8) ([]u8, error) {
 		}
 		if st == LookupStatus.deleted {
 			return nil, err_not_found()
+		}
+		if st == LookupStatus.found_merge {
+			merger := tx.db.opts.merger
+			if merger == nil {
+				return nil, err_no_merger()
+			}
+			if dst == nil {
+				dst = []u8{}
+			}
+			vm, max_rd, done, merr := tx.local_mem.collect_merge(merger, key, tx.local_seq, nil, 0)
+			if merr != nil {
+				return nil, merr
+			}
+			if done {
+				res := try vm.finish(true)
+				return append(dst[:0], ...res), nil
+			}
+			return tx.db.get_merge_from_db(key, tx.read_seq, dst, vm, max_rd)
 		}
 	}
 	return tx.db.get_into_at(key, tx.read_seq, dst)
@@ -178,6 +210,12 @@ pub fn (tx *Tx) has(key []u8) (bool, error) {
 		if st == LookupStatus.deleted {
 			return false, nil
 		}
+		if st == LookupStatus.found_merge {
+			if tx.db.opts.merger == nil {
+				return false, err_no_merger()
+			}
+			return true, nil
+		}
 	}
 	return tx.db.has_at(key, tx.read_seq)
 }
@@ -190,6 +228,22 @@ pub fn (tx *Tx) set(key []u8, val []u8) error {
 	tx.local_seq++
 	tx.ensure_local_mem().put_internal(key, tx.local_seq, KeyKind.put, val)
 	tx.batch.set(key, val)
+	return nil
+}
+
+// Buffers a blind merge operand for key in this transaction.
+// Does not add key to the transaction's read set, so concurrent blind merges
+// on the same key do not conflict with each other.
+pub fn (tx *Tx) merge(key []u8, operand []u8) error {
+	if tx.done {
+		return err_closed()
+	}
+	if tx.db.opts.merger == nil {
+		return err_no_merger()
+	}
+	tx.local_seq++
+	tx.ensure_local_mem().put_internal(key, tx.local_seq, KeyKind.merge, operand)
+	tx.batch.merge(key, operand)
 	return nil
 }
 

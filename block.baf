@@ -892,6 +892,9 @@ fn block_get_point(
 				if ik_kind == KeyKind.delete {
 					return LookupStatus.deleted, nil, ik_seq, nil
 				}
+				if ik_kind == KeyKind.merge {
+					return LookupStatus.found_merge, nil, ik_seq, nil
+				}
 				var out []u8
 				if copy_val {
 					if dst != nil {
